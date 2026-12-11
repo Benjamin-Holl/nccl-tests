@@ -577,9 +577,12 @@ testResult_t AllReduceRunTest(struct threadArgs* args, int root, ncclDataType_t 
   return testSuccess;
 }
 
+#ifndef NCCL_TESTS_ALL_REDUCE_RUN_TEST
+#define NCCL_TESTS_ALL_REDUCE_RUN_TEST AllReduceRunTest
+#endif
 NCCL_WEAK struct testEngine ncclTestEngine = {
   /* .getBuffSize = */ AllReduceGetBuffSize,
-  /* .runTest = */ AllReduceRunTest,
+  /* .runTest = */ NCCL_TESTS_ALL_REDUCE_RUN_TEST,
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2,14,0)
   /* .initCommConfig = */ nullptr,
 #endif

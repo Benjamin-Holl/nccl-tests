@@ -56,6 +56,8 @@ $ mpirun -np 64 -N 8 ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1
 
 See the [Performance](doc/PERFORMANCE.md) page for explanation about numbers, and in particular the "busbw" column.
 
+The [in-rank congestion benchmark](doc/ALL_REDUCE_CONGESTION.md) runs all-reduce alongside configurable compute and memory kernels on each participating GPU.
+
 ### Arguments
 
 Collective perf tests support the same set of arguments :

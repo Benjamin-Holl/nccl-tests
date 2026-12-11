@@ -376,6 +376,11 @@ void Allreduce(struct threadArgs* args, T* value, int average) {
   epoch ^= 1;
 }
 
+long long testGlobalMax(struct threadArgs* args, long long value) {
+  Allreduce(args, &value, /*max*/3);
+  return value;
+}
+
 // Reduce per-thread iteration times to a process-local max, then gather one row
 // per MPI process.
 void GatherProcessMaxIterTimes(struct threadArgs* args, double* localTimes, int nIters, double* recvBuf) {

@@ -48,6 +48,9 @@ set(COLLS
   sendrecv
   hypercube
 )
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11)
+  list(APPEND COLLS all_reduce_congested)
+endif()
 
 foreach(COLL IN LISTS COLLS)
   add_executable(${COLL}_perf ${COLL}.cu ${PERF_COMMON_SOURCES})

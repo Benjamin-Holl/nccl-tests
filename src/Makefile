@@ -42,6 +42,10 @@ DST_DIR := $(BUILDDIR)
 SRC_FILES := $(wildcard *.cu)
 OBJ_FILES := $(SRC_FILES:%.cu=${DST_DIR}/%.o)
 BIN_FILES_LIST := all_reduce all_gather broadcast reduce_scatter reduce alltoall alltoallv scatter gather sendrecv hypercube
+# The worker uses CUDA graphs and thread-local capture modes.
+ifeq ($(shell test "0$(CUDA_MAJOR)" -ge 11 && echo 1),1)
+BIN_FILES_LIST += all_reduce_congested
+endif
 
 # Tests that need a specific NCCL are left out of the build below the version
 # they require, so an older NCCL still builds everything else. Keep these in
@@ -112,6 +116,7 @@ ${DST_DIR}/%$(NAME_SUFFIX).o: %.cu common.h util.h $(TEST_VERIFIABLE_HDRS)
 	$(NVCC) -o $@ $(NVCUFLAGS) -c $<
 
 ${DST_DIR}/util$(NAME_SUFFIX).o: $(GIT_VERSION_FILE) nccl_profiler.h profiler_v5.h profiler_v6.h profiler_v7.h
+${DST_DIR}/all_reduce_congested.o: all_reduce.cu
 
 ${DST_DIR}/timer.o: timer.cc timer.h
 	@printf "Compiling  %-35s > %s\n" $< $@
