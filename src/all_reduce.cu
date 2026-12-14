@@ -51,7 +51,7 @@ testResult_t AllReduceInitData(struct threadArgs* args, ncclDataType_t type, ncc
     void* data = in_place ? args->recvbuffs[i] : args->sendbuffs[i];
     TESTCHECK(InitData(data, sendcount, 0, type, op, rep, nranks, rank));
     TESTCHECK(InitDataReduce(args->expected[i], recvcount, 0, type, op, rep, nranks));
-    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(syncTestData());
   }
   return testSuccess;
 }
@@ -577,12 +577,9 @@ testResult_t AllReduceRunTest(struct threadArgs* args, int root, ncclDataType_t 
   return testSuccess;
 }
 
-#ifndef NCCL_TESTS_ALL_REDUCE_RUN_TEST
-#define NCCL_TESTS_ALL_REDUCE_RUN_TEST AllReduceRunTest
-#endif
 NCCL_WEAK struct testEngine ncclTestEngine = {
   /* .getBuffSize = */ AllReduceGetBuffSize,
-  /* .runTest = */ NCCL_TESTS_ALL_REDUCE_RUN_TEST,
+  /* .runTest = */ AllReduceRunTest,
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2,14,0)
   /* .initCommConfig = */ nullptr,
 #endif

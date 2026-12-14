@@ -56,7 +56,7 @@ $ mpirun -np 64 -N 8 ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1
 
 See the [Performance](doc/PERFORMANCE.md) page for explanation about numbers, and in particular the "busbw" column.
 
-The [in-rank congestion benchmark](doc/ALL_REDUCE_CONGESTION.md) runs all-reduce alongside configurable compute and memory kernels on each participating GPU.
+The [cuBLAS congestion benchmarks](doc/CONGESTION.md) run a continuous 8192 × 8192 FP16 GEMM workload in the same process on each participating GPU. Use `all_gather_congested_perf`, `all_reduce_congested_perf`, `reduce_congested_perf` or `reduce_scatter_congested_perf` with the usual test arguments. Set `NCCL_TESTS_CONGESTION=none` for a baseline with the same executable.
 
 ### Arguments
 

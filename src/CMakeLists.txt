@@ -48,12 +48,18 @@ set(COLLS
   sendrecv
   hypercube
 )
-if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11)
-  list(APPEND COLLS all_reduce_congested)
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11 AND TARGET CUDA::cublas)
+  list(APPEND COLLS all_gather_congested all_reduce_congested reduce_congested reduce_scatter_congested)
 endif()
 
 foreach(COLL IN LISTS COLLS)
-  add_executable(${COLL}_perf ${COLL}.cu ${PERF_COMMON_SOURCES})
+  if(COLL MATCHES "^(.+)_congested$")
+    add_executable(${COLL}_perf ${CMAKE_MATCH_1}.cu congestion.cu ${PERF_COMMON_SOURCES})
+    target_compile_definitions(${COLL}_perf PRIVATE NCCL_TESTS_CONGESTED)
+    target_link_libraries(${COLL}_perf PRIVATE CUDA::cublas)
+  else()
+    add_executable(${COLL}_perf ${COLL}.cu ${PERF_COMMON_SOURCES})
+  endif()
   add_dependencies(${COLL}_perf generate_git_version)
   set_target_properties(${COLL}_perf PROPERTIES
     ENABLE_EXPORTS TRUE

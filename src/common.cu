@@ -274,9 +274,19 @@ static double parsesize(const char *value) {
     return size * units;
 }
 
+// Initialization and verification use only the default stream. Waiting on the
+// entire device would also drain queued GEMMs between benchmark cases.
+cudaError_t syncTestData() {
+#ifdef NCCL_TESTS_CONGESTED
+  return cudaStreamSynchronize(cudaStreamDefault);
+#else
+  return cudaDeviceSynchronize();
+#endif
+}
+
 testResult_t CheckDelta(void* results, void* expected, size_t count, size_t offset, ncclDataType_t type, ncclRedOp_t op, uint64_t seed, int nranks, int64_t *wrongEltN) {
   CUDACHECK(ncclVerifiableVerify(results, expected, count, (int)type, (int)op, nranks, seed, offset, wrongEltN, cudaStreamDefault));
-  CUDACHECK(cudaDeviceSynchronize());
+  CUDACHECK(syncTestData());
   return testSuccess;
 }
 
@@ -981,6 +991,12 @@ static void getGPUMemoryInfo(int64_t* ptotalGpuMem, int64_t* pfreeGpuMem) {
   if (pfreeGpuMem != nullptr) *pfreeGpuMem = freeGpuMem;
 }
 
+static testResult_t runCollectives(struct threadArgs* args) {
+  return ncclTestEngine.runTest(args, ncclroot, (ncclDataType_t)nccltype,
+      nccltype < 0 ? "all" : test_typenames[nccltype], (ncclRedOp_t)ncclop,
+      ncclop < 0 ? "all" : test_opnames[ncclop]);
+}
+
 testResult_t threadRunTests(struct threadArgs* args) {
   //  capture the free memory before
   int64_t* totalGpuFreeMem = (int64_t*)calloc(args->nGpus*2, sizeof(int64_t));
@@ -993,7 +1009,11 @@ testResult_t threadRunTests(struct threadArgs* args) {
   // will be done on the current GPU (by default : 0) and if the GPUs are in
   // exclusive mode those operations will fail.
   CUDACHECK(cudaSetDevice(args->gpus[0]));
-  TESTCHECK(ncclTestEngine.runTest(args, ncclroot, (ncclDataType_t)nccltype, test_typenames[nccltype], (ncclRedOp_t)ncclop, test_opnames[ncclop]));
+#ifdef NCCL_TESTS_CONGESTED
+  TESTCHECK(runCongested(args, runCollectives));
+#else
+  TESTCHECK(runCollectives(args));
+#endif
 
   // Capture the memory used by the GPUs
   for (int g = 0; g < args->nGpus; ++g) {
@@ -1468,6 +1488,10 @@ int main(int argc, char* argv[], char **envp) {
             "[-U,--tuning <0/1> report NCCL tuning info (NCCL >= 2.28; full detail >= 2.31) (default: 0)] \n\t"
             "[-h,--help]\n",
           programName);
+#ifdef NCCL_TESTS_CONGESTED
+        printf("In-process cuBLAS load per benchmark GPU (8192 x 8192 FP16 GEMM).\n"
+               "NCCL_TESTS_CONGESTION=high|none (default high), NCCL_TESTS_CONGESTION_WARMUP_MS=2000\n");
+#endif
         return 0;
     }
   }
@@ -1872,12 +1896,13 @@ testResult_t run() {
     if (t)
       TESTCHECK(threadLaunch(threads.data()+t));
     else
-      TESTCHECK(threads[t].func(&threads[t].args));
+      threads[t].ret = threads[t].func(&threads[t].args);
   }
 
-  // Wait for other threads and accumulate stats and errors
+  // A coordinated setup failure also returns an error on thread zero. Join
+  // all workers before propagating it so no joinable thread is destroyed.
+  for (int t=nThreads-1; t>0; t--) threads[t].thread.join();
   for (int t=nThreads-1; t>=0; t--) {
-    if (t) threads[t].thread.join();
     TESTCHECK(threads[t].ret);
     if (t) {
       errors[0] += errors[t];

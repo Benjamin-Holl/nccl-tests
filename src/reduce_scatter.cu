@@ -29,7 +29,7 @@ testResult_t ReduceScatterInitData(struct threadArgs* args, ncclDataType_t type,
     TESTCHECK(InitData(data, sendcount, 0, type, op, rep, nranks, rank));
     CUDACHECK(cudaMemcpy(args->expected[i], args->recvbuffs[i], args->expectedBytes, cudaMemcpyDefault));
     TESTCHECK(InitDataReduce(args->expected[i], recvcount, rank*recvcount, type, op, rep, nranks));
-    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(syncTestData());
   }
   return testSuccess;
 }

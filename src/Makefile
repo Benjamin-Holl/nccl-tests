@@ -42,9 +42,10 @@ DST_DIR := $(BUILDDIR)
 SRC_FILES := $(wildcard *.cu)
 OBJ_FILES := $(SRC_FILES:%.cu=${DST_DIR}/%.o)
 BIN_FILES_LIST := all_reduce all_gather broadcast reduce_scatter reduce alltoall alltoallv scatter gather sendrecv hypercube
-# The worker uses CUDA graphs and thread-local capture modes.
+# CUBLAS_COMPUTE_32F requires CUDA 11. Keep cuBLAS out of stock binaries.
 ifeq ($(shell test "0$(CUDA_MAJOR)" -ge 11 && echo 1),1)
-BIN_FILES_LIST += all_reduce_congested
+CONGESTED_COLLS := all_gather all_reduce reduce reduce_scatter
+CONGESTED_BINS := $(CONGESTED_COLLS:%=$(DST_DIR)/%_congested_perf$(NAME_SUFFIX))
 endif
 
 # Tests that need a specific NCCL are left out of the build below the version
@@ -79,7 +80,7 @@ TEST_OS_LIB := $(TEST_OS_BUILDDIR)/libnccl_test_os.a
 NVCUFLAGS += -I$(TEST_OS_SRCDIR)
 NVLDFLAGS += -L$(TEST_OS_BUILDDIR) -lnccl_test_os
 
-build: os.build ${BIN_FILES}
+build: os.build ${BIN_FILES} $(CONGESTED_BINS)
 
 clean:
 	rm -rf ${DST_DIR}
@@ -116,23 +117,35 @@ ${DST_DIR}/%$(NAME_SUFFIX).o: %.cu common.h util.h $(TEST_VERIFIABLE_HDRS)
 	$(NVCC) -o $@ $(NVCUFLAGS) -c $<
 
 ${DST_DIR}/util$(NAME_SUFFIX).o: $(GIT_VERSION_FILE) nccl_profiler.h profiler_v5.h profiler_v6.h profiler_v7.h
-${DST_DIR}/all_reduce_congested.o: all_reduce.cu
+
+${DST_DIR}/common_congested$(NAME_SUFFIX).o: common.cu common.h util.h $(TEST_VERIFIABLE_HDRS)
+	@printf "Compiling  %-35s > %s\n" $< $@
+	@mkdir -p ${DST_DIR}
+	$(NVCC) -o $@ $(NVCUFLAGS) -DNCCL_TESTS_CONGESTED -c $<
 
 ${DST_DIR}/timer.o: timer.cc timer.h
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p ${DST_DIR}
 	$(CXX) $(CXXFLAGS) -o $@ -c $<
 
+PERF_DEPS := $(DST_DIR)/util$(NAME_SUFFIX).o $(DST_DIR)/timer.o $(TEST_OS_LIB)
 ifeq ($(DSO), 1)
-${DST_DIR}/%_perf$(NAME_SUFFIX): ${DST_DIR}/%.o ${DST_DIR}/common$(NAME_SUFFIX).o ${DST_DIR}/util$(NAME_SUFFIX).o ${DST_DIR}/timer.o $(TEST_VERIFIABLE_LIBS) $(TEST_OS_LIB)
-	@printf "Linking  %-35s > %s\n" $< $@
-	@mkdir -p ${DST_DIR}
-	$(NVCC) -o $@ $(NVCUFLAGS) $^ -L$(TEST_VERIFIABLE_BUILDDIR) -lverifiable ${NVLDFLAGS} -Xlinker "--enable-new-dtags" -Xlinker "-rpath,\$$ORIGIN:\$$ORIGIN/verifiable" -Xlinker --export-dynamic
+PERF_DEPS += $(TEST_VERIFIABLE_LIBS)
+PERF_LIBS = -L$(TEST_VERIFIABLE_BUILDDIR) -lverifiable -Xlinker "--enable-new-dtags" -Xlinker "-rpath,\$$ORIGIN:\$$ORIGIN/verifiable"
 else
-${DST_DIR}/%_perf$(NAME_SUFFIX):${DST_DIR}/%.o ${DST_DIR}/common$(NAME_SUFFIX).o ${DST_DIR}/util$(NAME_SUFFIX).o ${DST_DIR}/timer.o $(TEST_VERIFIABLE_OBJS) $(TEST_OS_LIB)
+PERF_DEPS += $(TEST_VERIFIABLE_OBJS)
+endif
+
+${DST_DIR}/%_perf$(NAME_SUFFIX): $(DST_DIR)/%.o $(DST_DIR)/common$(NAME_SUFFIX).o $(PERF_DEPS)
 	@printf "Linking  %-35s > %s\n" $< $@
 	@mkdir -p ${DST_DIR}
-	$(NVCC) -o $@ $(NVCUFLAGS) $^ ${NVLDFLAGS} -Xlinker --export-dynamic
+	$(NVCC) -o $@ $(NVCUFLAGS) $^ $(PERF_LIBS) $(NVLDFLAGS) -Xlinker --export-dynamic
+
+ifneq ($(CONGESTED_BINS),)
+$(CONGESTED_BINS): $(DST_DIR)/%_congested_perf$(NAME_SUFFIX): $(DST_DIR)/%.o $(DST_DIR)/common_congested$(NAME_SUFFIX).o $(DST_DIR)/congestion$(NAME_SUFFIX).o $(PERF_DEPS)
+	@printf "Linking  %-35s > %s\n" $< $@
+	@mkdir -p ${DST_DIR}
+	$(NVCC) -o $@ $(NVCUFLAGS) $^ $(PERF_LIBS) $(NVLDFLAGS) -lcublas -Xlinker --export-dynamic
 endif
 
 ifneq ($(MPI), 1)
