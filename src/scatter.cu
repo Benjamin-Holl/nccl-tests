@@ -26,7 +26,7 @@ testResult_t ScatterInitData(struct threadArgs* args, ncclDataType_t type, ncclR
     void* data = in_place ? args->recvbuffs[i] : args->sendbuffs[i];
     if (rank == root) TESTCHECK(InitData(data, sendcount, 0, type, ncclSum, rep, 1, 0));
     TESTCHECK(InitData(args->expected[i], recvcount, rank*recvcount, type, ncclSum, rep, 1, 0));
-    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(syncTestData());
   }
   return testSuccess;
 }

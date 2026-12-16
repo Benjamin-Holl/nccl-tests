@@ -32,7 +32,7 @@ testResult_t HyperCubeInitData(struct threadArgs* args, ncclDataType_t type, ncc
     for (int j=0; j<nranks; j++) {
       TESTCHECK(InitData((char*)args->expected[i] + args->sendBytes*j, sendcount, 0, type, ncclSum, 33*rep + j, 1, 0));
     }
-    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(syncTestData());
   }
   return testSuccess;
 }

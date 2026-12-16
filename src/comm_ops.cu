@@ -41,6 +41,9 @@ int main() {
 
 #include "nccl.h"
 #include "mpi.h"
+#ifdef NCCL_TESTS_CONGESTED
+#include "congestion.h"
+#endif
 
 #define ABORT_EXIT do { \
   fprintf(stderr, "Aborting due to error in %s:%d\n", __FILE__, __LINE__); \
@@ -1202,6 +1205,9 @@ int main(int argc, char **argv) {
   // tests, based on rank in MPI_COMM_WORLD.
   CUDACHECK(cudaSetDevice(rank % nDevs));
   prepare_work(timing_prempi);
+#ifdef NCCL_TESTS_CONGESTED
+  startMpiCongestion(rank, rank % nDevs);
+#endif
 
   all_timings.push_back(timing_prempi);
 
@@ -1229,6 +1235,9 @@ int main(int argc, char **argv) {
     nrank_test = next_step(nrank_test);
   }
 
+#ifdef NCCL_TESTS_CONGESTED
+  stopMpiCongestion();
+#endif
   cleanup_work();
 
   timing_print_summary_grouped(all_timings.data(), all_timings.size());

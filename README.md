@@ -56,7 +56,7 @@ $ mpirun -np 64 -N 8 ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1
 
 See the [Performance](doc/PERFORMANCE.md) page for explanation about numbers, and in particular the "busbw" column.
 
-The [cuBLAS congestion benchmarks](doc/CONGESTION.md) run a continuous 8192 × 8192 FP16 GEMM workload in the same process on each participating GPU. Use `all_gather_congested_perf`, `all_reduce_congested_perf`, `reduce_congested_perf` or `reduce_scatter_congested_perf` with the usual test arguments. Set `NCCL_TESTS_CONGESTION=none` for a baseline with the same executable.
+The [compute congestion benchmarks](doc/CONGESTION.md) run a separate Tensor Core workload on each benchmark GPU in the same process. For example, run `NCCL_TESTS_CONGESTION=75 ./build/all_reduce_congested_perf -g 4`. Replace `_perf` with `_congested_perf` for the other tests. Levels 1–100 scale the compute grid relative to the GPU's SM count. The new default is 100. Use 0 for an idle control or `cublas` for the original 8192 × 8192 GEMM. The guide includes a repeatability check across independent launches.
 
 ### Arguments
 

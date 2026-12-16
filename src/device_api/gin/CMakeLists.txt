@@ -63,33 +63,41 @@ function(add_gin_perf_category category_dir)
     foreach(runner_file ${runner_sources})
         get_filename_component(runner_name ${runner_file} NAME_WE)
         string(REGEX REPLACE "_main$" "" test_name ${runner_name})
-        set(target_name ${test_name}_perf)
+        set(targets ${test_name}_perf)
+        if(TARGET nccl_test_congestion)
+            list(APPEND targets ${test_name}_congested_perf)
+        endif()
+        foreach(target_name IN LISTS targets)
+            add_executable(${target_name}
+                ${runner_file}
+                ${CMAKE_CURRENT_SOURCE_DIR}/utils/common.cc
+                ${CMAKE_CURRENT_SOURCE_DIR}/utils/args.cc
+                ${CMAKE_CURRENT_SOURCE_DIR}/utils/gin_context.cc
+            )
 
-        add_executable(${target_name}
-            ${runner_file}
-            ${CMAKE_CURRENT_SOURCE_DIR}/utils/common.cc
-            ${CMAKE_CURRENT_SOURCE_DIR}/utils/args.cc
-            ${CMAKE_CURRENT_SOURCE_DIR}/utils/gin_context.cc
-        )
+            gin_perf_target_compile_options(${target_name} ${category_dir})
 
-        gin_perf_target_compile_options(${target_name} ${category_dir})
+            set_target_properties(${target_name} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/device_api/gin/${category_dir}
+            )
 
-        set_target_properties(${target_name} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/device_api/gin/${category_dir}
-        )
+            gin_perf_target_includes(${target_name})
 
-        gin_perf_target_includes(${target_name})
-
-        target_link_libraries(${target_name}
-            PRIVATE
-            ${tests_lib}
-            nccl_tests_options
-            nccl
-            MPI::MPI_CXX
-            CUDA::cudart
-            m
-            stdc++
-        )
+            target_link_libraries(${target_name}
+                PRIVATE
+                ${tests_lib}
+                nccl_tests_options
+                nccl
+                MPI::MPI_CXX
+                CUDA::cudart
+                m
+                stdc++
+            )
+            if(target_name MATCHES "_congested_perf$")
+                target_compile_definitions(${target_name} PRIVATE MPI_SUPPORT NCCL_TESTS_CONGESTED)
+                target_link_libraries(${target_name} PRIVATE nccl_test_congestion)
+            endif()
+        endforeach()
     endforeach()
 endfunction()
 

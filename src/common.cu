@@ -5,6 +5,9 @@
  ************************************************************************/
 
 #include "common.h"
+#ifdef NCCL_TESTS_CONGESTED
+#include "congestion.h"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <type_traits>
@@ -275,7 +278,7 @@ static double parsesize(const char *value) {
 }
 
 // Initialization and verification use only the default stream. Waiting on the
-// entire device would also drain queued GEMMs between benchmark cases.
+// entire device would also drain queued compute between benchmark cases.
 cudaError_t syncTestData() {
 #ifdef NCCL_TESTS_CONGESTED
   return cudaStreamSynchronize(cudaStreamDefault);
@@ -461,12 +464,22 @@ void ReduceProcessMaxIterTimes(double* iterTimes, const double* allProcessTimes,
   }
 }
 
+#ifdef NCCL_TESTS_CONGESTED
+// Allocate once before starting the background stream. Repeated pinned
+// allocations in validation can synchronize the device between cases.
+static thread_local int64_t* validationCounts = nullptr;
+#endif
+
 testResult_t CheckData(struct threadArgs* args, ncclDataType_t type, ncclRedOp_t op, int root, int in_place, int64_t *wrongElts) {
   int nranks = args->nProcs*args->nGpus*args->nThreads;
   size_t count = args->expectedBytes/wordSize(type);
 
+#ifdef NCCL_TESTS_CONGESTED
+  int64_t* wrongPerGpu = validationCounts;
+#else
   int64_t *wrongPerGpu = nullptr;
   CUDACHECK(cudaHostAlloc((void**)&wrongPerGpu, args->nGpus*sizeof(int64_t), cudaHostAllocMapped));
+#endif
 
   for (int i=0; i<args->nGpus; i++) {
     int rank = ((args->proc*args->nThreads + args->thread)*args->nGpus + i);
@@ -502,7 +515,9 @@ testResult_t CheckData(struct threadArgs* args, ncclDataType_t type, ncclRedOp_t
 
   *wrongElts = 0;
   for (int i=0; i < args->nGpus; i++) *wrongElts += wrongPerGpu[i];
+#ifndef NCCL_TESTS_CONGESTED
   cudaFreeHost(wrongPerGpu);
+#endif
 
   if (args->reportErrors && *wrongElts) args->errors[0]++;
   return testSuccess;
@@ -732,7 +747,7 @@ testResult_t destroyEvents(struct threadArgs* args, int eventIters) {
   return testSuccess;
 }
 
-testResult_t BenchTime(struct threadArgs* args, ncclDataType_t type, ncclRedOp_t op, int root, int in_place) {
+testResult_t BenchTime(struct threadArgs* args, size_t requestedBytes, ncclDataType_t type, ncclRedOp_t op, int root, int in_place) {
   size_t count = args->nbytes / wordSize(type);
   if (datacheck) {
     // Initialize sendbuffs, recvbuffs and expected
@@ -768,6 +783,9 @@ testResult_t BenchTime(struct threadArgs* args, ncclDataType_t type, ncclRedOp_t
   // Performance Benchmark
   double collOnlySec = 0;
   int pairedEvents = record && blocking_coll == 3;
+#ifdef NCCL_TESTS_CONGESTED
+  if (cudaGraphLaunches < 1) beginCongestionSample();
+#endif
   timer tim;
   for (int iter = 0; iter < iters; iter++) {
     double t0 = tim.elapsed();
@@ -798,6 +816,9 @@ testResult_t BenchTime(struct threadArgs* args, ncclDataType_t type, ncclRedOp_t
     }
     // Resync CPU, restart timing, launch cuda graph
     Barrier(args);
+#ifdef NCCL_TESTS_CONGESTED
+    beginCongestionSample();
+#endif
     tim.reset();
     for (int l=0; l<cudaGraphLaunches; l++) {
       for (int i=0; i<args->nGpus; i++) {
@@ -814,6 +835,9 @@ testResult_t BenchTime(struct threadArgs* args, ncclDataType_t type, ncclRedOp_t
   // Exclude per-iteration result processing from the reported time.
   double deltaSec = (blocking_coll == 3 ? collOnlySec : tim.elapsed())/(iters*agg_iters);
   if (cudaGraphLaunches >= 1) deltaSec = deltaSec/cudaGraphLaunches;
+#ifdef NCCL_TESTS_CONGESTED
+  endCongestionSample();
+#endif
 
   if (record) {
     // completeColl skips the stream sync for blocking modes 1 and 2 with a single aggregated iteration.
@@ -824,6 +848,10 @@ testResult_t BenchTime(struct threadArgs* args, ncclDataType_t type, ncclRedOp_t
   }
 
   Allreduce(args, &deltaSec, average);
+#ifdef NCCL_TESTS_CONGESTED
+  reportCongestionSample(requestedBytes, max(args->sendBytes, args->expectedBytes), in_place,
+                         deltaSec * 1.e6, type, op, root);
+#endif
 
 #if CUDART_VERSION >= 11030
   if (cudaGraphLaunches >= 1) {
@@ -970,8 +998,8 @@ testResult_t TimeTest(struct threadArgs* args, ncclDataType_t type, const char* 
     for (size_t size = args->minbytes; size<=args->maxbytes; size = ((args->stepfactor > 1) ? size*args->stepfactor : size+args->stepbytes)) {
       setupArgs(size, type, args);
       writeBenchmarkLinePreamble(max(args->sendBytes, args->expectedBytes), args->nbytes / wordSize(type), typeName, opName, root);
-      TESTCHECK(BenchTime(args, type, op, root, 0));
-      TESTCHECK(BenchTime(args, type, op, root, 1));
+      TESTCHECK(BenchTime(args, size, type, op, root, 0));
+      TESTCHECK(BenchTime(args, size, type, op, root, 1));
       writeBenchmarkLineTerminator(iters, "");
     }
   } while (--repeat);
@@ -1010,7 +1038,26 @@ testResult_t threadRunTests(struct threadArgs* args) {
   // exclusive mode those operations will fail.
   CUDACHECK(cudaSetDevice(args->gpus[0]));
 #ifdef NCCL_TESTS_CONGESTED
-  TESTCHECK(runCongested(args, runCollectives));
+  auto maximum = [args](long long value) { return testGlobalMax(args, value); };
+  if (datacheck) {
+    cudaError_t err = cudaHostAlloc(&validationCounts, args->nGpus * sizeof(int64_t), cudaHostAllocMapped);
+    if (maximum(err != cudaSuccess)) {
+      if (err == cudaSuccess) cudaFreeHost(validationCounts);
+      free(totalGpuFreeMem);
+      return testCudaError;
+    }
+  }
+  int result = startCongestion(args->proc, args->thread, args->nGpus, args->gpus,
+                               is_main_proc && args->thread == 0, maximum);
+  if (!result) result = stopCongestion(runCollectives(args));
+  if (datacheck) {
+    cudaFreeHost(validationCounts);
+    validationCounts = nullptr;
+  }
+  if (result) {
+    free(totalGpuFreeMem);
+    return static_cast<testResult_t>(result);
+  }
 #else
   TESTCHECK(runCollectives(args));
 #endif
@@ -1489,8 +1536,9 @@ int main(int argc, char* argv[], char **envp) {
             "[-h,--help]\n",
           programName);
 #ifdef NCCL_TESTS_CONGESTED
-        printf("In-process cuBLAS load per benchmark GPU (8192 x 8192 FP16 GEMM).\n"
-               "NCCL_TESTS_CONGESTION=high|none (default high), NCCL_TESTS_CONGESTION_WARMUP_MS=2000\n");
+        printf("In-process FP16 Tensor Core pressure per GPU. Levels scale the grid by SM count.\n"
+               "NCCL_TESTS_CONGESTION=0..100|none|cublas|high (default 100, high = legacy cuBLAS)\n"
+               "NCCL_TESTS_CONGESTION_WARMUP_MS=2000\n");
 #endif
         return 0;
     }

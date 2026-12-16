@@ -210,7 +210,6 @@ struct testThread {
 extern void Barrier(struct threadArgs* args);
 extern long long testGlobalMax(struct threadArgs* args, long long value);
 extern cudaError_t syncTestData();
-extern testResult_t runCongested(threadArgs* args, threadFunc_t run);
 extern testResult_t TimeTest(struct threadArgs* args, ncclDataType_t type, const char* typeName, ncclRedOp_t op,  const char* opName, int root);
 extern testResult_t InitDataReduce(void* data, const size_t count, const size_t offset, ncclDataType_t type, ncclRedOp_t op, const uint64_t seed, const int nranks);
 extern testResult_t InitData(void* data, const size_t count, size_t offset, ncclDataType_t type, ncclRedOp_t op, const uint64_t seed, const int nranks, const int rank);

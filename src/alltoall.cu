@@ -38,7 +38,7 @@ testResult_t AlltoAllInitData(struct threadArgs* args, ncclDataType_t type, nccl
       size_t partcount = sendcount/nranks;
       TESTCHECK(InitData((char*)args->expected[i] + j*partcount*wordSize(type), partcount, rank*partcount, type, ncclSum, 33*rep + j, 1, 0));
     }
-    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(syncTestData());
   }
   // We don't support in-place alltoall
   args->reportErrors = in_place ? 0 : 1;

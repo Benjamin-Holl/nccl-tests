@@ -49,14 +49,18 @@ set(COLLS
   hypercube
 )
 if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11 AND TARGET CUDA::cublas)
-  list(APPEND COLLS all_gather_congested all_reduce_congested reduce_congested reduce_scatter_congested)
+  add_library(nccl_test_congestion STATIC congestion.cu)
+  target_include_directories(nccl_test_congestion PRIVATE ${CMAKE_SOURCE_DIR}/os)
+  target_link_libraries(nccl_test_congestion PRIVATE nccl_tests_options nccl nccl_test_os CUDA::cudart CUDA::cublas)
+  list(TRANSFORM COLLS APPEND "_congested" OUTPUT_VARIABLE CONGESTED_COLLS)
+  list(APPEND COLLS ${CONGESTED_COLLS})
 endif()
 
 foreach(COLL IN LISTS COLLS)
   if(COLL MATCHES "^(.+)_congested$")
-    add_executable(${COLL}_perf ${CMAKE_MATCH_1}.cu congestion.cu ${PERF_COMMON_SOURCES})
+    add_executable(${COLL}_perf ${CMAKE_MATCH_1}.cu ${PERF_COMMON_SOURCES})
     target_compile_definitions(${COLL}_perf PRIVATE NCCL_TESTS_CONGESTED)
-    target_link_libraries(${COLL}_perf PRIVATE CUDA::cublas)
+    target_link_libraries(${COLL}_perf PRIVATE nccl_test_congestion)
   else()
     add_executable(${COLL}_perf ${COLL}.cu ${PERF_COMMON_SOURCES})
   endif()
@@ -99,28 +103,38 @@ if(MPI_FOUND)
     message(STATUS "Skipping communicator operations test: NCCL version code "
                    "${NCCL_HEADER_VERSION} is older than ${COMM_OPS_MIN_NCCL_VERSION}")
   else()
-    add_executable(comm_ops_perf comm_ops.cu)
-    set_target_properties(comm_ops_perf PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
-    )
+    set(comm_targets comm_ops_perf)
+    if(TARGET nccl_test_congestion)
+      list(APPEND comm_targets comm_ops_congested_perf)
+    endif()
+    foreach(target IN LISTS comm_targets)
+      add_executable(${target} comm_ops.cu)
+      set_target_properties(${target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+      )
 
-    target_include_directories(comm_ops_perf
-      PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/os
-        ${MPI_CXX_INCLUDE_DIRS}
-    )
+      target_include_directories(${target}
+        PRIVATE
+          ${CMAKE_CURRENT_SOURCE_DIR}
+          ${CMAKE_SOURCE_DIR}/os
+          ${MPI_CXX_INCLUDE_DIRS}
+      )
 
-    target_link_libraries(comm_ops_perf
-      PRIVATE
-        nccl_tests_options
-        nccl
-        CUDA::cudart
-        CUDA::cuda_driver
-        nccl_test_os
-        MPI::MPI_CXX
-    )
+      target_link_libraries(${target}
+        PRIVATE
+          nccl_tests_options
+          nccl
+          CUDA::cudart
+          CUDA::cuda_driver
+          nccl_test_os
+          MPI::MPI_CXX
+      )
 
-    target_compile_definitions(comm_ops_perf PRIVATE MPI_SUPPORT)
+      target_compile_definitions(${target} PRIVATE MPI_SUPPORT)
+      if(target STREQUAL "comm_ops_congested_perf")
+        target_compile_definitions(${target} PRIVATE NCCL_TESTS_CONGESTED)
+        target_link_libraries(${target} PRIVATE nccl_test_congestion)
+      endif()
+    endforeach()
   endif()
 endif()

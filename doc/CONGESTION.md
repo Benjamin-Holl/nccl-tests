@@ -1,56 +1,96 @@
-# Measuring NCCL under continuous cuBLAS load
+# Measuring NCCL under compute pressure
 
-Each congested executable starts one cuBLAS worker per GPU assigned to the benchmark. The worker shares the rank's process and CUDA context. Select devices with the usual nccl-tests options, including `-g`, `-t` and `CUDA_VISIBLE_DEVICES`. With MPI, each process loads only its own GPUs. No extra stress process or MPS service is required.
+Each `*_congested_perf` executable runs a compute worker per assigned GPU in the same process and CUDA context as the benchmark. The usual NCCL arguments, stdout table, data validation and device selection apply. Worker diagnostics go to stderr. Stock `*_perf` executables have no worker or added cuBLAS dependency.
 
-| Collective | Loaded by default | Stock control |
-| --- | --- | --- |
-| All-gather | `all_gather_congested_perf` | `all_gather_perf` |
-| All-reduce | `all_reduce_congested_perf` | `all_reduce_perf` |
-| Reduce | `reduce_congested_perf` | `reduce_perf` |
-| Reduce-scatter | `reduce_scatter_congested_perf` | `reduce_scatter_perf` |
+## Quick start on four A100s
 
-## Build and run
-
-Use the usual Make or CMake build with CUDA 11 or later and cuBLAS development files. The executable names are also the CMake targets. To build just the four loaded tests from the nccl-tests directory with Make, set `CUDA_HOME` and `NCCL_HOME` for your installation and run the following in Bash.
+Build with CUDA 11 or later, cuBLAS development files and NCCL. Set `NCCL_HOME` to the NCCL installation or build directory. The architecture flag below selects A100 for a faster build. Omit it for a multi-architecture build.
 
 ```bash
-make -C src -j4 BUILDDIR="$PWD/build" \
-  "$PWD"/build/{all_gather,all_reduce,reduce,reduce_scatter}_congested_perf
-```
-
-On Linux, if NCCL and CUDA are outside the system library path, point the loader at the same libraries used for the build.
-
-```bash
+export CUDA_HOME=/usr/local/cuda
+export NCCL_HOME="$PWD/../nccl/build"
 export LD_LIBRARY_PATH="$NCCL_HOME/lib:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+make -j4 NVCC_GENCODE="-gencode=arch=compute_80,code=sm_80"
+
+NCCL_TESTS_CONGESTION=75 NCCL_TESTS_CONGESTION_WARMUP_MS=5000 \
+  ./build/all_reduce_congested_perf -g 4 -b 8 -e 1G -f 2 -w 25 -n 100 -c 1 \
+  >all_reduce-75.out 2>all_reduce-75.log
 ```
 
-For a paired comparison on two GPUs, run the same binary twice. The stock timing, reporting, reduction operations, roots, in-place and out-of-place cases, and correctness checks apply in both runs.
+The standard runners are `all_reduce`, `all_gather`, `broadcast`, `reduce_scatter`, `reduce`, `alltoall`, `alltoallv`, `scatter`, `gather`, `sendrecv` and `hypercube`. Append `_congested_perf` to each name. Both Make and CMake build these variants. A Make `NAME_SUFFIX` follows `_perf` as usual.
+
+When their stock targets are enabled, the MPI-only `comm_ops_congested_perf` and all eight GIN runners under `build/device_api/gin/{latency,throughput}/` also support the same pressure settings. These standalone harnesses report pressure for the whole sweep. Communicator tests start the load after CUDA and MPI initialization and buffer allocation. GIN starts it after device communicator setup, including on the passive peer. Their usual rank and NCCL requirements still apply.
+
+For MPI, export identical settings on every rank. Each process loads its assigned GPUs. For example, with an MPI build and four ranks on one host, use
 
 ```bash
-args=(-g 2 -b 8K -e 128M -f 2 -w 20 -n 100 -c 1)
-NCCL_TESTS_CONGESTION=none ./build/all_reduce_congested_perf "${args[@]}" >none.out 2>none.log
-NCCL_TESTS_CONGESTION=high ./build/all_reduce_congested_perf "${args[@]}" >high.out 2>high.log
+export NCCL_TESTS_CONGESTION=75
+mpirun -np 4 ./build/reduce_scatter_congested_perf -g 1 -b 8M -e 128M -f 2 -w 25 -n 200 -c 1
 ```
 
-For MPI, build with `MPI=1` and export identical settings to all processes. For example, an Open MPI launch on four GPUs can use one GPU per process.
+## Choosing a load
+
+| `NCCL_TESTS_CONGESTION` | Work per GPU | Blocks per kernel on a 108-SM GPU |
+|---|---|---:|
+| `0` or `none` | Idle control with the same warm-up wait | 0 |
+| `1` | Smallest tensor grid | 1 |
+| `25` | Quarter grid | 27 |
+| `50` | Half grid | 54 |
+| `75` | Three-quarter grid | 81 |
+| `100` (new default) | Full grid | 108 |
+| `cublas` or `high` | Original 8192 × 8192 FP16 GEMM | Library selected |
+
+Every integer from 1 through 100 is supported. The grid has `max(1, round(SM_count * level / 100))` blocks with half ties rounded up. Some levels coincide on smaller GPUs. CUDA schedules the blocks. A level specifies grid size and does not guarantee SM placement, a utilization percentage, a particular TFLOP/s rate or a proportional NCCL slowdown. Compare achieved rates at the same message size and buffer mode.
+
+Start at 75 for substantial load with some scheduling headroom. Compare 90 and 100 against `cublas` at the sizes of interest when matching a previous experiment. Choose the closest measured compute rate in a pilot, then keep the level fixed in independent runs. The large GEMM also reads and writes much more memory, so matching arithmetic throughput alone cannot reproduce every type of interference.
+
+`NCCL_TESTS_CONGESTION_WARMUP_MS` sets the common warm-up wait from 0 to 600000 ms (default 2000). Use a longer warm-up if clocks or temperatures are still changing. The usual `-w` independently sets NCCL warm-up iterations per case.
+
+## How the workload runs
+
+* The `tensor-v1` kernel uses 256 threads per block, eight warps and four independent FP32 accumulators per warp. Each warp performs 256 rounds of four FP16 16 × 16 × 16 matrix multiply-accumulates. Operands come from registers and a shared read-only 1 KiB set of tiles. The kernel writes a checksum per warp. It requires a device image built for SM 70 or newer.
+* The block performs 67,108,864 floating-point operations counting each multiply-add as two. Each graph replay runs eight consecutive bounded kernels. A worker keeps 16 graph replays queued on a nonblocking stream. It waits on the oldest completion while later replays execute. No host duty-cycle sleeps or per-collective launches set the pressure. Short finite kernels allow other work to make progress even when kernels cannot execute together.
+* At 108 blocks each kernel contains 7.25 GFLOP. At a hypothetical 270 TFLOP/s this takes about 27 microseconds, compared with about 4.1 milliseconds for an 8192-cubed GEMM at that same rate. These are arithmetic estimates. They exclude dispatch, contention and clock changes.
+* The legacy `cublas-v1` mode queues four one-GEMM graphs. It uses two untransposed FP16 matrices filled with 0.125, FP32 accumulation and FP16 output. Allow 384 MiB for matrices and 32 MiB for workspace per GPU, plus library overhead.
+* Every worker must finish a replay before the coordinated warm-up. Workers run through NCCL warm-ups, timed cases, validation and rank synchronization. Worker errors propagate to the benchmark. The common harness reuses its pinned validation buffer and waits only on the data initialization stream during setup and verification.
+
+## Checking run-to-run variability
+
+First check functionality across all 11 standard runners. The Python tool uses the standard library and launches one process at a time with validation enabled. Use a power of two GPU count for `hypercube`.
 
 ```bash
-mpirun -np 4 ./build/reduce_scatter_congested_perf -g 1 -b 8K -e 128M -f 2 -w 20 -n 100 -c 1
+python3 tools/check_congestion.py --gpus 4 --smoke --levels 0 25 50 75 100 cublas
 ```
 
-## Load and synchronization
+For a pilot on the four primary collectives, start with longer windows for small messages. Each command creates its own results directory. The split below is a starting point for four A100s. Increase `--iters` if coverage is insufficient. A 256-byte lower bound avoids zero-length transfers from alignment in some collectives. For AllReduce alone, use `--benchmarks all_reduce --min-bytes 8` to include the smallest cases.
 
-- `NCCL_TESTS_CONGESTION=high` is the default. It reproduces the matrix operation used by `cublas_stress --devices all --size 8192 --duty-cycle 100`. Each `cublasGemmEx` multiplies two untransposed 8192 × 8192 FP16 matrices filled with 0.125. The output is FP16 with FP32 accumulation, alpha 1, beta 0 and `CUBLAS_GEMM_DEFAULT`. Allow 384 MiB for the three matrices and 32 MiB for the private workspace per GPU, plus library overhead and NCCL test buffers.
-- Each worker runs eight initial GEMMs, captures one GEMM in a CUDA graph and queues four replays on a private nonblocking stream. After the oldest event completes, the worker immediately refills that slot. This removes duty-cycle calibration and periodic sleeps. There is no per-collective compute launch or timed wait for the background stream.
-- Once every GPU has completed a graph replay and refilled its queue, the workers continue through a common warm-up and the entire test sweep. This includes the NCCL warm-ups, every message size and validation. All ranks finish the sweep before stopping and draining workers. A worker error fails the run.
-- `NCCL_TESTS_CONGESTION=none` starts zero workers. Both modes observe `NCCL_TESTS_CONGESTION_WARMUP_MS` (default 2000, integer from 0 to 600000) before the NCCL sweep. The usual `-w` controls NCCL warm-up iterations separately. The former synthetic all-reduce presets and kernel tuning variables do not configure this workload.
+```bash
+common=(--gpus 4 --benchmarks all_reduce all_gather reduce reduce_scatter
+        --levels 0 50 75 100 --runs 10 --warmup-ms 5000)
+python3 tools/check_congestion.py "${common[@]}" --min-bytes 256 --max-bytes 1M --iters 5000
+python3 tools/check_congestion.py "${common[@]}" --min-bytes 2M --max-bytes 1G --iters 500
+```
 
-## Check repeatability
+For small messages where CPU submission dominates, try a separate experiment using `--iters 100 --graphs 50` (NCCL graph capture and replay). Keep graph mode consistent within comparisons. The background workload always uses its own graph. The original GEMM needs much longer sampling windows, so compare it first with `--min-bytes 128M --max-bytes 1G --iters 200 --levels 75 90 100 cublas`.
 
-Run `python3 tools/check_congestion.py --gpus 2` to exercise all four binaries with validation enabled. The script reverses the order in the second pair, checks per-GPU progress and saves stdout and stderr under a fresh directory in `build/`. Use `--build-dir` to select another build. One GPU is sufficient for a functional check. Use multiple GPUs for communication comparisons.
+Each run is a new process. The checker shuffles the levels within each round using a recorded seed and preserves stdout, stderr, settings and individual measurements. It accepts 10, 20 or 30 launches per level. Internal iterations in one launch contribute one latency observation per case. Omit `--benchmarks` to check all 11 standard tests. The automated checker targets the single-process, single-host-thread harness with one or more GPUs.
 
-Keep the command, binary, GPU mapping, CUDA, cuBLAS and NCCL versions, power and clock policy, and NCCL tuning consistent. Leave CPU time for the worker threads. Save the exit status and both output streams. Compare the same message sizes and buffer modes over repeated runs.
+| Metric across independent launches | Target used by `summary.csv` |
+|---|---:|
+| Per-GPU compute TFLOP/s CV, each case and whole sweep | ≤ 1% |
+| NCCL latency CV, each size and buffer mode | ≤ 2% |
+| Relative half-width of a two-sided 95% confidence interval for the mean | ≤ 5% |
 
-Stderr includes the load settings, device mapping and version information. For each device, compare `warmup_gemms / warmup_s` and `sweep_gemms / sweep_s` across trials. These are host-observed completion rates. The sweep includes validation and time between cases. A very short sweep can finish within a single GEMM.
+These are experimental targets. There is no hardware-independent guarantee. The checker uses sample standard deviation divided by the mean for CV. The Student interval half-width in percent is `t(0.975, runs - 1) * CV_percent / sqrt(runs)`. Interpret it under independent, approximately normal launch means. Inspect drifts, outliers or multiple modes before drawing conclusions. A CV above 5% warrants investigation. No outlier removal or automatic retries are performed.
 
-`sweep_queue_drains` counts refills where even the newest queued GEMM had already completed. Nonzero counts indicate possible gaps in pressure. Zero cannot prove uninterrupted GPU execution. Scheduling, thermals and other traffic can still change overlap and timing. Use a separate GPU trace if you need to measure exact overlap.
+* Exit 0 means every checked series passed, or the requested smoke test completed. Smoke mode checks launch, validation and sweep progress only.
+* Exit 1 means at least one series missed a target. Inspect `summary.csv` and the raw logs.
+* Exit 2 indicates a failed launch, invalid configuration or inadequate measurement. A queue drain, a changed mapping, a missing case or insufficient sampling invalidates the run. The checker requires at least ten completed batch intervals and their total duration to be within 10% of the timed window for each loaded GPU. These are measurement quality checks.
+
+## Reading the logs
+
+For the common harness, match `case`, `proc` and `thread` on stderr. The case record gives requested and actual byte counts, buffer mode, type, operation, root and full-precision benchmark latency. The GPU records give the batch count, GPU elapsed milliseconds, TFLOP/s and observed queue drains. Timing snapshots bracket the measured loop or graph replay and exclude validation. The feeder processes events asynchronously. The benchmark thread takes snapshots and logs outside its timer. The `sweep_*` records include warm-ups of individual cases, validation and gaps between cases.
+
+Rates use the sum of elapsed CUDA event intervals between consecutive background graph completions. A case excludes the first observed interval at its start and incomplete work at the end. Host scheduling can shift the observed boundaries. Zero samples indicate a short window or stalled progress. A drain means the last queued event had already completed at a refill check. Zero drains cannot prove gap-free execution or exact overlap. Check a separate GPU trace for that question.
+
+Keep the allocation, GPU order, clock and power policy, software versions and NCCL tuning fixed. Leave CPU cores available for feeder threads and NCCL progress. Record any thermal or power throttling. Examine achieved compute pressure and NCCL latency separately. A configuration can have stable compute throughput and variable communication time.

@@ -1,5 +1,8 @@
 #include "common.h"
 #include "gin_context.h"
+#ifdef NCCL_TESTS_CONGESTED
+#include "../../../congestion.h"
+#endif
 
 
 /*
@@ -133,6 +136,9 @@ void gin_perf_run(int argc, char** argv, const args_t* args, const gin_benchmark
     print_header(bench);
   }
 
+#ifdef NCCL_TESTS_CONGESTED
+  startMpiCongestion(rank, dev);
+#endif
   for (size_t size = args->minbytes; size <= args->maxbytes;) {
     size_t numElems = size / sizeof(int);
 
@@ -198,6 +204,9 @@ void gin_perf_run(int argc, char** argv, const args_t* args, const gin_benchmark
   }
 
   MPICHECK_FATAL(MPI_Barrier(MPI_COMM_WORLD));
+#ifdef NCCL_TESTS_CONGESTED
+  stopMpiCongestion();
+#endif
   gin_devComm_destroy(comm, &ctx);
   NCCLCHECK_FATAL(ncclCommDestroy(comm));
   if (measures) {

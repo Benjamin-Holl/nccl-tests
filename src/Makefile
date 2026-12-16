@@ -44,7 +44,7 @@ OBJ_FILES := $(SRC_FILES:%.cu=${DST_DIR}/%.o)
 BIN_FILES_LIST := all_reduce all_gather broadcast reduce_scatter reduce alltoall alltoallv scatter gather sendrecv hypercube
 # CUBLAS_COMPUTE_32F requires CUDA 11. Keep cuBLAS out of stock binaries.
 ifeq ($(shell test "0$(CUDA_MAJOR)" -ge 11 && echo 1),1)
-CONGESTED_COLLS := all_gather all_reduce reduce reduce_scatter
+CONGESTED_COLLS := $(BIN_FILES_LIST)
 CONGESTED_BINS := $(CONGESTED_COLLS:%=$(DST_DIR)/%_congested_perf$(NAME_SUFFIX))
 endif
 
@@ -69,6 +69,9 @@ ifeq ($(COMM_OPS_NCCL_TOO_OLD),1)
 $(warning Skipping communicator operations test: NCCL version code $(NCCL_HEADER_VERSION) is older than $(COMM_OPS_MIN_NCCL_VERSION))
 else
 EXTRA_BIN_FILES += comm_ops
+ifneq ($(CONGESTED_BINS),)
+EXTRA_BIN_FILES += comm_ops_congested
+endif
 endif
 endif
 
@@ -118,7 +121,9 @@ ${DST_DIR}/%$(NAME_SUFFIX).o: %.cu common.h util.h $(TEST_VERIFIABLE_HDRS)
 
 ${DST_DIR}/util$(NAME_SUFFIX).o: $(GIT_VERSION_FILE) nccl_profiler.h profiler_v5.h profiler_v6.h profiler_v7.h
 
-${DST_DIR}/common_congested$(NAME_SUFFIX).o: common.cu common.h util.h $(TEST_VERIFIABLE_HDRS)
+${DST_DIR}/congestion$(NAME_SUFFIX).o: congestion.h congestion_config.h
+
+${DST_DIR}/common_congested$(NAME_SUFFIX).o: common.cu congestion.h common.h util.h $(TEST_VERIFIABLE_HDRS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p ${DST_DIR}
 	$(NVCC) -o $@ $(NVCUFLAGS) -DNCCL_TESTS_CONGESTED -c $<
@@ -155,6 +160,14 @@ else ifeq ($(COMM_OPS_NCCL_TOO_OLD),1)
 ${DST_DIR}/comm_ops_perf$(NAME_SUFFIX):
 	$(error Communicator operations test requires NCCL version code $(COMM_OPS_MIN_NCCL_VERSION) or newer)
 else
+ifneq ($(CONGESTED_BINS),)
+${DST_DIR}/comm_ops_congested$(NAME_SUFFIX).o: comm_ops.cu congestion.h
+	@mkdir -p $(@D)
+	$(NVCC) -o $@ $(NVCUFLAGS) -DNCCL_TESTS_CONGESTED -c $<
+
+${DST_DIR}/comm_ops_congested_perf$(NAME_SUFFIX): ${DST_DIR}/comm_ops_congested$(NAME_SUFFIX).o ${DST_DIR}/congestion$(NAME_SUFFIX).o $(TEST_OS_LIB)
+	$(NVCC) -o $@ $(NVCUFLAGS) $^ ${NVLDFLAGS} -lcublas
+endif
 ${DST_DIR}/comm_ops_perf$(NAME_SUFFIX): ${DST_DIR}/comm_ops.o $(TEST_OS_LIB)
 	@printf "Linking  %-35s > %s\n" $< $@
 	@mkdir -p ${DST_DIR}
@@ -211,6 +224,13 @@ $(DEVICE_API_GIN_UTILS_DST)/%.o: $(DEVICE_API_GIN_UTILS_SRCDIR)/%.cu
 	@mkdir -p $(DEVICE_API_GIN_UTILS_DST)
 	$(NVCC) -o $@ $(DEVICE_API_GIN_EXTRA_INC) $(NVCUFLAGS) -c $<
 
+# Reuse the stock GIN kernels and runners. Only the harness starts the load.
+DEVICE_API_GIN_LOAD_OBJS := $(filter-out $(DEVICE_API_GIN_UTILS_DST)/common.o,$(DEVICE_API_GIN_UTILS_OBJS)) \
+  $(DEVICE_API_GIN_UTILS_DST)/common_congested.o $(DST_DIR)/congestion$(NAME_SUFFIX).o
+$(DEVICE_API_GIN_UTILS_DST)/common_congested.o: $(DEVICE_API_GIN_UTILS_SRCDIR)/common.cc congestion.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(DEVICE_API_GIN_EXTRA_INC) -DMPI_SUPPORT -DNCCL_TESTS_CONGESTED -o $@ -c $<
+
 # Allow a single benchmark to be requested with the repository-relative path.
 build/device_api/gin/%: $(BUILDDIR)/device_api/gin/%
 	@:
@@ -228,6 +248,12 @@ DEVICE_API_GIN_$(1)_BINS := $$(patsubst $$(DEVICE_API_GIN_$(1)_SRCDIR)/%_main.cu
 ifneq ($$(DEVICE_API_GIN_MPI_ENABLED),)
 ifneq ($$(DEVICE_API_GIN_NCCL_TOO_OLD),1)
 build: $$(DEVICE_API_GIN_$(1)_BINS)
+ifneq ($$(CONGESTED_BINS),)
+DEVICE_API_GIN_$(1)_LOAD_BINS := $$(DEVICE_API_GIN_$(1)_BINS:%_perf=%_congested_perf)
+build: $$(DEVICE_API_GIN_$(1)_LOAD_BINS)
+$$(DEVICE_API_GIN_$(1)_LOAD_BINS): $$(DEVICE_API_GIN_$(1)_DST)/%_congested_perf: $$(DEVICE_API_GIN_$(1)_DST)/%_main.o $$(DEVICE_API_GIN_LOAD_OBJS) $$(DEVICE_API_GIN_$(1)_LIB) $$(TEST_OS_LIB)
+	$$(NVCC) -o $$@ $$(NVCUFLAGS) $$^ $$(NVLDFLAGS) -lcublas
+endif
 endif
 endif
 

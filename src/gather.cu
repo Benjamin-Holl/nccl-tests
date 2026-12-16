@@ -30,7 +30,7 @@ testResult_t GatherInitData(struct threadArgs* args, ncclDataType_t type, ncclRe
     if (rank == root) {
       TESTCHECK(InitData(args->expected[i], nranks*sendcount, 0, type, ncclSum, rep, 1, 0));
     }
-    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(syncTestData());
   }
   return testSuccess;
 }

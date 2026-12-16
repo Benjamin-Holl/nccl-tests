@@ -1,55 +1,212 @@
-"""Run paired single-process smoke tests and keep the raw measurements."""
+"""Measure repeatability over independent single-process nccl-tests launches."""
 
 import argparse
+from collections import defaultdict
+import csv
+import json
+import math
 import os
 from pathlib import Path
+import random
+import re
+import statistics
 import subprocess
+import sys
 import tempfile
 
+BENCHMARKS = ("all_reduce", "all_gather", "broadcast", "reduce_scatter", "reduce",
+              "alltoall", "alltoallv", "scatter", "gather", "sendrecv", "hypercube")
+# Two-sided 95% Student critical values, indexed by launches (df = n - 1).
+T95 = {10: 2.262157, 20: 2.093024, 30: 2.045230}
 
-def check_run(binary, gpus, mode, prefix):
-    command = [str(binary), "-g", str(gpus), "-b", "8M", "-e", "128M",
-               "-f", "2", "-w", "10", "-n", "50", "-c", "1"]
-    env = dict(os.environ, NCCL_TESTS_CONGESTION=mode, NCCL_TESTS_CONGESTION_WARMUP_MS="2000")
-    out, log = prefix.with_suffix(".out"), prefix.with_suffix(".log")
-    with out.open("w") as stdout, log.open("w") as stderr:
-        subprocess.run(command, env=env, stdout=stdout, stderr=stderr, check=True, timeout=300)
 
-    records = [dict(field.split("=", 1) for field in line.split()[2:])
-               for line in log.read_text().splitlines() if line.startswith("# congestion ")]
-    recipes = [r for r in records if "recipe" in r]
-    if len(recipes) != 1 or recipes[0]["preset"] != mode:
-        raise RuntimeError(f"Missing or incorrect congestion mode in {log}")
-    devices = [r["device"] for r in records if "pci" in r]
-    summaries = [r for r in records if "sweep_gemms" in r]
-    expected = gpus if mode == "high" else 0
-    if (len(devices) != expected or len(set(devices)) != expected or
-            sorted(devices) != sorted(r["device"] for r in summaries)):
-        raise RuntimeError(f"Unexpected set of workers in {log}")
-    for r in summaries:
-        if int(r["warmup_gemms"]) == 0 or int(r["sweep_gemms"]) == 0:
-            raise RuntimeError(f"No observed GEMM progress on device {r['device']} in {log}")
-        rate = int(r["sweep_gemms"]) / float(r["sweep_s"])
-        print(f"  GPU {r['device']}  {rate:.2f} GEMM/s  queue drains {r['sweep_queue_drains']}")
+def size(text):
+    match = re.fullmatch(r"([1-9][0-9]*)([KMG]?)", text.upper())
+    if not match:
+        raise argparse.ArgumentTypeError("use a positive byte count, optionally with K, M or G")
+    return int(match[1]) * 1024 ** ("", "K", "M", "G").index(match[2])
+
+
+def unique(records, field):
+    index = {int(r[field]): r for r in records}
+    if len(index) != len(records):
+        raise ValueError(f"duplicate {field} record")
+    return index
+
+
+def parse_log(text, level, gpus, sizes, iterations, smoke=False):
+    """Require one unambiguous record for every requested case and GPU."""
+    records = [dict(token.split("=", 1) for token in line.split()[2:])
+               for line in text.splitlines() if line.startswith("# congestion ")]
+    recipe, = [r for r in records if "recipe" in r]
+    if level == "cublas":
+        if recipe["recipe"] != "cublas-v1":
+            raise ValueError("wrong cuBLAS recipe")
+    elif recipe["recipe"] != "tensor-v1" or int(recipe["level"]) != int(level):
+        raise ValueError("wrong tensor pressure level")
+
+    expected = 0 if level == "0" else gpus
+    info = unique([r for r in records if "pci" in r], "device")
+    summaries = unique([r for r in records if "sweep_batches" in r], "device")
+    if len(info) != expected or len({r["pci"] for r in info.values()}) != expected or info.keys() != summaries.keys():
+        raise ValueError("missing, duplicate or unexpected GPU")
+    # Keys must be identical across launches, including device mapping and versions.
+    cases = unique([r for r in records if "latency_us" in r], "case")
+    samples = defaultdict(list)
+    for r in records:
+        if "case" in r and "device" in r:
+            samples[int(r["case"])].append(r)
+    if set(cases) != set(range(1, len(sizes) * 2 + 1)) or samples.keys() - cases.keys():
+        raise ValueError("incomplete or unexpected case sequence")
+
+    identity = {i: (r["actual_bytes"], r["type"], r["op"], r["root"]) for i, r in cases.items()}
+    metadata = (recipe, info, identity)
+    metrics = {}
+    for gpu, record in summaries.items():
+        if int(recipe["warmup_ms"]) >= 1000 and int(record["warmup_batches"]) <= 0:
+            raise ValueError(f"GPU {gpu} made no progress during warmup")
+        if int(record["sweep_batches"]) <= 0 or int(record["sweep_queue_drains"]) != 0:
+            raise ValueError(f"GPU {gpu} made no progress or its queue drained")
+        if level != "cublas":
+            blocks = max(1, (int(info[gpu]["sms"]) * int(level) + 50) // 100)
+            if int(info[gpu]["blocks"]) != blocks:
+                raise ValueError(f"unexpected grid on GPU {gpu}")
+        metrics[("sweep_tflops", 0, "-", gpu)] = float(record["sweep_tflops"])
+
+    for i, record in sorted(cases.items()):
+        requested = sizes[(i - 1) // 2]
+        in_place = (i - 1) % 2
+        if int(record["bytes"]) != requested or int(record["in_place"]) != in_place:
+            raise ValueError(f"wrong size or mode at case {i}")
+        actual = int(record["actual_bytes"])
+        if actual <= 0:
+            raise ValueError(f"case {i} rounded to zero bytes, increase --min-bytes")
+        mode = "in" if in_place else "out"
+        latency = float(record["latency_us"])
+        metrics[("latency_us", requested, mode, "-")] = latency
+        by_gpu = unique(samples[i], "device")
+        if by_gpu.keys() != info.keys():
+            raise ValueError(f"missing pressure sample in case {i}")
+        for gpu, r in by_gpu.items():
+            batches = int(r["batches"])
+            if int(r["queue_drains"]) != 0:
+                raise ValueError(f"queue drained in case {i}, GPU {gpu}")
+            if smoke:
+                continue
+            # The worker reports whole intervals between adjacent CUDA events.
+            # Reject short windows or excessive lag instead of accepting a noisy rate.
+            ms = float(r["gpu_ms"])
+            if batches < 10 or ms <= 0 or not 0.9 * latency * iterations <= ms * 1000 <= 1.1 * latency * iterations:
+                raise ValueError(f"insufficient coverage at {requested} bytes ({mode}), GPU {gpu}, "
+                                 f"{batches} batches in {ms:g} ms. Increase --iters or --graphs")
+            rate = float(r["tflops"])
+            if not math.isclose(rate, batches * float(info[gpu]["batch_flops"]) / (ms * 1e9),
+                                rel_tol=1e-6):
+                raise ValueError(f"inconsistent compute counters at case {i}, GPU {gpu}")
+            metrics[("case_tflops", requested, mode, gpu)] = rate
+    if not all(math.isfinite(x) and x > 0 for x in metrics.values()):
+        raise ValueError("non-positive or non-finite measurement")
+    return metadata, metrics
+
+
+def summarize(metric, values):
+    n = len(values)
+    avg = statistics.mean(values)
+    cv = 100 * statistics.stdev(values) / avg
+    half_width = T95[n] * cv / math.sqrt(n)
+    limit = 2 if metric == "latency_us" else 1
+    status = "PASS" if cv <= limit and half_width <= 5 else "FAIL"
+    return avg, cv, half_width, limit, status
+
+
+def execute(args, results, sizes):
+    series = defaultdict(list)
+    setups = {}
+    rng = random.Random(args.seed)
+    runs = 1 if args.smoke else args.runs
+    for bench in args.benchmarks:
+        cmd = [str(args.build_dir / f"{bench}_congested_perf"), "-g", str(args.gpus),
+               "-b", str(sizes[0]), "-e", str(sizes[-1]), "-f", "2", "-w", "25",
+               "-n", str(args.iters), "-G", str(args.graphs), "-c", "1"]
+        for run in range(1, runs + 1):
+            order = list(args.levels)
+            rng.shuffle(order)
+            for level in order:
+                prefix = results / f"{bench}-{level}-{run:02d}"
+                print(prefix.name, flush=True)
+                env = dict(os.environ, NCCL_TESTS_CONGESTION=level,
+                           NCCL_TESTS_CONGESTION_WARMUP_MS=str(args.warmup_ms))
+                log = prefix.with_suffix(".log")
+                with prefix.with_suffix(".out").open("w") as stdout, log.open("w") as stderr:
+                    subprocess.run(cmd, env=env, stdout=stdout, stderr=stderr,
+                                   check=True, timeout=args.timeout)
+                setup, measurements = parse_log(log.read_text(), level, args.gpus, sizes,
+                                                args.iters * max(1, args.graphs), args.smoke)
+                if setups.setdefault((bench, level), setup) != setup:
+                    raise ValueError(f"configuration or GPU mapping changed in {log}")
+                for key, value in measurements.items():
+                    series[(bench, level, *key)].append(value)
+    if args.smoke:
+        print("Smoke test passed. Repeatability was not assessed.")
+        return 0
+    failed = 0
+    with (results / "summary.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["benchmark", "level", "metric", "requested_bytes", "buffer_mode", "gpu",
+                         "mean", "cv_pct", "ci95_half_width_pct", "cv_limit_pct", "status",
+                         *(f"run_{i}" for i in range(1, runs + 1))])
+        for key, values in sorted(series.items()):
+            if len(values) != runs:
+                raise ValueError(f"incomplete series for {key}")
+            stats = summarize(key[2], values)
+            writer.writerow([*key, *stats, *values])
+            if stats[-1] != "PASS":
+                failed += 1
+                print(f"FAIL {key} CV {stats[1]:.3f}% (limit {stats[3]}%), 95% CI ±{stats[2]:.3f}%")
+    print(f"{failed} of {len(series)} series exceeded the targets. See {results / 'summary.csv'}")
+    return int(bool(failed))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
+    parser.add_argument("--benchmarks", nargs="+", choices=BENCHMARKS, default=BENCHMARKS)
     parser.add_argument("--gpus", type=int, default=1)
+    parser.add_argument("--levels", nargs="+", default=["50", "100"], help="0..100 or cublas")
+    parser.add_argument("--runs", type=int, choices=tuple(T95), default=10)
+    parser.add_argument("--smoke", action="store_true", help="one functional launch per level, no CV claim")
+    parser.add_argument("--min-bytes", type=size, default="8M")
+    parser.add_argument("--max-bytes", type=size, default="128M")
+    parser.add_argument("--iters", type=int, default=200)
+    parser.add_argument("--graphs", type=int, default=0, help="NCCL CUDA graph replays (-G)")
+    parser.add_argument("--warmup-ms", type=int, default=2000)
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--seed", type=int, default=1234)
     args = parser.parse_args()
-    if args.gpus < 1:
-        parser.error("--gpus must be positive")
+    if args.gpus < 1 or args.iters < 1 or args.graphs < 0 or args.timeout < 1 or not 0 <= args.warmup_ms <= 600000:
+        parser.error("invalid GPU count, iteration count, graph count, timeout or warmup")
+    if "hypercube" in args.benchmarks and args.gpus & (args.gpus - 1):
+        parser.error("hypercube requires a power of two GPU count")
+    if not set(args.levels) <= {"cublas", *(str(i) for i in range(101))}:
+        parser.error("levels must be integers in [0,100] or cublas")
+    if any(len(set(x)) != len(x) for x in (args.benchmarks, args.levels)):
+        parser.error("duplicate benchmark or pressure level")
+    sizes = [args.min_bytes]
+    while sizes[-1] < args.max_bytes:
+        sizes.append(sizes[-1] * 2)
+    if sizes[-1] != args.max_bytes:
+        parser.error("sizes must form a doubling series from --min-bytes to --max-bytes")
+    if not args.build_dir.is_dir():
+        parser.error(f"build directory does not exist: {args.build_dir}")
     results = Path(tempfile.mkdtemp(dir=args.build_dir, prefix="congestion-check-"))
     print(f"Saving output in {results}", flush=True)
-    for coll in ("all_gather", "all_reduce", "reduce", "reduce_scatter"):
-        binary = args.build_dir / f"{coll}_congested_perf"
-        # Reverse the order in the second pair to reduce thermal bias.
-        for i, mode in enumerate(("none", "high", "high", "none"), 1):
-            prefix = results / f"{coll}-{i}-{mode}"
-            print(prefix.name, flush=True)
-            check_run(binary, args.gpus, mode, prefix)
+    (results / "settings.json").write_text(json.dumps(vars(args), default=str, indent=2))
+    try:
+        return execute(args, results, sizes)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        print(f"INVALID RUN in {results} — {error}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
