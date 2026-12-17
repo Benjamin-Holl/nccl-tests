@@ -21,11 +21,7 @@ using Clock = std::chrono::steady_clock;
 constexpr int matrixSize = 8192;
 constexpr size_t elements = size_t(matrixSize) * matrixSize;
 constexpr size_t workspaceBytes = 32u << 20;
-constexpr int threads = 256;
-constexpr int steps = 256;       // Four independent 16x16x16 MMAs per warp per step.
-constexpr int kernels = 8;       // Serial kernels per tensor graph.
 constexpr int queueDepth = 32;   // Host wakeups are off the critical path.
-constexpr double flopsPerBlock = double(threads / 32) * steps * 4 * 2 * 16 * 16 * 16;
 constexpr double gemmFlops = 2.0 * matrixSize * matrixSize * matrixSize;
 
 // Checking the device image also catches JIT from pre-Volta PTX on a newer GPU.
@@ -39,7 +35,7 @@ __device__ __constant__ int tensorImage =
 // Only register operands in the hot loop. Each warp has a small, deterministic
 // checksum output. Bounded grids let other streams make progress even when a
 // particular NCCL kernel cannot co-reside with this kernel.
-__global__ void tensorWork(float* sink, const __half* tiles, int iterations) {
+__global__ void __launch_bounds__(1024) tensorWork(float* sink, const __half* tiles, int iterations) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   using namespace nvcuda;
   using A = wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>;
@@ -132,7 +128,9 @@ struct Workload {
     return testSuccess;
   }
 
-  testResult_t prepareTensor(int blocks) {
+  testResult_t prepareTensor(int blocks, const Config& config) {
+    const int threads = config.threads();
+    const int steps = config.steps();
     int supported;
     CUDACHECK(cudaMemcpyFromSymbol(&supported, tensorImage, sizeof(supported)));
     if (!supported) {
@@ -148,7 +146,7 @@ struct Workload {
     CUDACHECK(cudaGetLastError());
     CUDACHECK(cudaStreamSynchronize(stream));
     CUDACHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    for (int i = 0; i < kernels; ++i)
+    for (int i = 0; i < config.kernels(); ++i)
       tensorWork<<<blocks, threads, 0, stream>>>(sink, data, steps);
     cudaError_t captured = cudaGetLastError();
     cudaError_t ended = cudaStreamEndCapture(stream, &graph);
@@ -178,8 +176,8 @@ struct Workload {
       TESTCHECK(prepareGemm(version));
       flops = gemmFlops;
     } else {
-      TESTCHECK(prepareTensor(blocks));
-      flops = blocks * flopsPerBlock * kernels;
+      TESTCHECK(prepareTensor(blocks, config));
+      flops = config.batchFlops(blocks);
     }
     CUDACHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
     // A spare lets us refill before processing the two completed timestamps.
@@ -338,9 +336,10 @@ int startCongestion(int proc, int thread, int nGpus, const int* gpus, bool leade
               "compute=fp32 algo=default workspace_bytes=%zu warmup_ms=%u\n",
               matrixSize, workspaceBytes, config.warmupMs);
     else
-      fprintf(stderr, "# congestion recipe=tensor-v1 preset=%s level=%u threads=%d steps=%d "
+      fprintf(stderr, "# congestion recipe=%s preset=%s level=%u threads=%d steps=%d "
               "kernels_per_batch=%d input=fp16 compute=fp32 warmup_ms=%u\n",
-              config.level ? "tensor" : "none", config.level, threads, steps, kernels, config.warmupMs);
+              config.contention ? "contention-v1" : "tensor-v1", config.level ? "tensor" : "none",
+              config.level, config.threads(), config.steps(), config.kernels(), config.warmupMs);
   }
 
   group.proc = proc;

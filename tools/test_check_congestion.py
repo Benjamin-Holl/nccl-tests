@@ -60,8 +60,43 @@ class CongestionTests(unittest.TestCase):
     def test_short_window_is_flagged(self):
         text = log().replace("batches=50 gpu_ms=10 tflops=144.95514624", "batches=0 gpu_ms=0 tflops=0", 1)
         _, metrics, issues = check.parse_log(text, "50", 2, [8192], 100)
-        self.assertEqual(issues[0][:4], ("INVALID", 8192, "out", 0))
+        self.assertEqual(issues[0][:4], ("SHORT", 8192, "out", 0))
         self.assertIsNone(metrics[("case_tflops", 8192, "out", 0)])
+
+    def test_explore_limits(self):
+        for metric in ("latency_us", "case_tflops"):
+            self.assertEqual(check.summarize(metric, [96, 96, 100, 104, 104], "explore")[-1], "PASS")
+            self.assertEqual(check.summarize(metric, [95, 95, 100, 105, 105], "explore")[-1], "FAIL")
+
+    def test_explore_launch_and_reports(self):
+        def simulate(cmd, *, env, stderr, **kwargs):
+            self.assertEqual(cmd[cmd.index("-n") + 1], "50")
+            self.assertEqual(cmd[cmd.index("-G") + 1], "0")
+            self.assertEqual(env["NCCL_TESTS_CONGESTION_MODE"], "contention")
+            level = env["NCCL_TESTS_CONGESTION"]
+            steps = 8 + int(level)
+            work = 864 * 32 * steps * 4 * 2 * 16**3
+            # Deliberately invert the latency ordering to check reporting.
+            latency = {"0": 100, "50": 400, "100": 300}[level]
+            ms = latency * 50 / 1000
+            text = log(level).replace("tensor-v1", f"contention-v1 threads=1024 steps={steps} kernels_per_batch=1")
+            text = text.replace("blocks=54 batch_flops=28991029248", f"blocks=864 batch_flops={work}")
+            text = text.replace("latency_us=100", f"latency_us={latency}")
+            stderr.write(text.replace("gpu_ms=10 tflops=144.95514624", f"gpu_ms={ms} tflops={50 * work / ms / 1e9}"))
+
+        with TemporaryDirectory(dir=".") as directory:
+            argv = ["check", "--build-dir", directory, "--benchmarks", "all_reduce", "--gpus", "2",
+                    "--levels", "0", "50", "100", "--min-bytes", "8K", "--max-bytes", "8K"]
+            with patch("sys.argv", argv), patch("builtins.print"), \
+                    patch("subprocess.run", side_effect=simulate) as mock:
+                self.assertEqual(check.main(), 0)
+                self.assertEqual(mock.call_count, 15)
+            with next(Path(directory).glob("*/scaling.csv")).open() as stream:
+                row = next(r for r in csv.DictReader(stream) if r["level"] == "100")
+                self.assertEqual(float(row["change_pct"]), -25)
+                self.assertEqual(float(row["ratio_to_idle"]), 3)
+            with next(Path(directory).glob("*/measurements.csv")).open() as stream:
+                self.assertEqual(len(list(csv.DictReader(stream))), 90)
 
     def test_sample_sd_and_ci(self):
         values = [99] * 5 + [101] * 5
@@ -86,7 +121,7 @@ class CongestionTests(unittest.TestCase):
             stderr.write(output)
 
         with TemporaryDirectory(dir=".") as directory:
-            argv = ["check_congestion", "--build-dir", directory, "--benchmarks", "all_reduce",
+            argv = ["check_congestion", "--profile", "strict", "--build-dir", directory, "--benchmarks", "all_reduce",
                     "--levels", "0", "50", "--gpus", "2", "--iters", "100",
                     "--min-bytes", "8K", "--max-bytes", "8K"]
             with patch("sys.argv", argv), patch("builtins.print"), \

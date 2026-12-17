@@ -12,8 +12,8 @@ export NCCL_HOME="$PWD/../nccl/build"
 export LD_LIBRARY_PATH="$NCCL_HOME/lib:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 make -j4 NVCC_GENCODE="-gencode=arch=compute_80,code=sm_80"
 
-NCCL_TESTS_CONGESTION=75 NCCL_TESTS_CONGESTION_WARMUP_MS=5000 \
-  ./build/all_reduce_congested_perf -g 4 -b 8 -e 1G -f 2 -w 25 -n 100 -c 1 \
+NCCL_TESTS_CONGESTION_MODE=contention NCCL_TESTS_CONGESTION=75 \
+  ./build/all_reduce_congested_perf -g 4 -b 8 -e 1G -f 2 -w 5 -n 50 -c 1 \
   >all_reduce-75.out 2>all_reduce-75.log
 ```
 
@@ -25,10 +25,31 @@ For MPI, export identical settings on every rank. Each process loads its assigne
 
 ```bash
 export NCCL_TESTS_CONGESTION=75
-mpirun -np 4 ./build/reduce_scatter_congested_perf -g 1 -b 8M -e 128M -f 2 -w 25 -n 200 -c 1
+mpirun -np 4 ./build/reduce_scatter_congested_perf -g 1 -b 8M -e 128M -f 2 -w 5 -n 50 -c 1
 ```
 
 ## Choosing a load
+
+The worker supports two ways to vary compute pressure. Keep the same mode for every level of an experiment, including the control. Direct launches default to `spatial` for compatibility with prior experiments. The checker's default exploratory profile explicitly requests `contention`. The two scales differ.
+
+### Contention mode for stronger scheduling interference
+
+Set `NCCL_TESTS_CONGESTION_MODE=contention` or pass `--mode contention` to the checker. Each numeric level 1–100 runs a grid with eight blocks per SM in total, 1024 threads per block and one kernel per graph. At fixed grid size each warp runs `8 + level` rounds of four matrix multiply-accumulates. Level 0 disables the worker. The `cublas` and `high` settings still run the original GEMM.
+
+On a 108-SM A100 this gives 864 blocks. The intent is to keep more blocks waiting for SM resources and vary the duration of a continuously queued unit of work. The kernel does real arithmetic without sleeps or dependencies on the NCCL stream. It terminates after a fixed instruction count.
+
+| Level | Work per kernel on 108 SMs | Estimated kernel duration at 274 TFLOP/s |
+|---|---:|---:|
+| 25 | 29.90 GFLOP | 109 µs |
+| 50 | 52.55 GFLOP | 192 µs |
+| 75 | 75.20 GFLOP | 274 µs |
+| 100 | 97.84 GFLOP | 357 µs |
+
+These arithmetic estimates exclude dispatch and concurrent traffic. They describe the compute kernel alone. The level controls work per launch. Even low positive levels can saturate the Tensor Cores. Neither achieved TFLOP/s nor NCCL latency is guaranteed to increase with level. Use the measured response at the message sizes of interest and report any inversions.
+
+### Spatial mode for varying concurrent blocks
+
+Set `NCCL_TESTS_CONGESTION_MODE=spatial` or pass `--mode spatial` to reproduce the original `tensor-v1` grid.
 
 | `NCCL_TESTS_CONGESTION` | Work per GPU | Blocks per kernel on a 108-SM GPU |
 |---|---|---:|
@@ -37,12 +58,12 @@ mpirun -np 4 ./build/reduce_scatter_congested_perf -g 1 -b 8M -e 128M -f 2 -w 25
 | `25` | Quarter grid | 27 |
 | `50` | Half grid | 54 |
 | `75` | Three-quarter grid | 81 |
-| `100` (new default) | Full grid | 108 |
+| `100` (default) | Full grid | 108 |
 | `cublas` or `high` | Original 8192 × 8192 FP16 GEMM | Library selected |
 
 Every integer from 1 through 100 is supported. The grid has `max(1, round(SM_count * level / 100))` blocks with half ties rounded up. Some levels coincide on smaller GPUs. CUDA schedules the blocks. A level specifies grid size and does not guarantee SM placement, a utilization percentage, a particular TFLOP/s rate or a proportional NCCL slowdown. Compare achieved rates at the same message size and buffer mode.
 
-Start at 75 for substantial load with some scheduling headroom. Compare 90 and 100 against `cublas` at the sizes of interest when matching a previous experiment. Choose the closest measured compute rate in a pilot, then keep the level fixed in independent runs. The large GEMM also reads and writes much more memory, so matching arithmetic throughput alone cannot reproduce every type of interference.
+At high grid widths a few delayed blocks can extend the whole kernel. Check achieved throughput at each size when matching a previous experiment. Choose the closest measured compute rate in a pilot, then keep the level fixed in independent runs. The large GEMM also reads and writes much more memory, so matching arithmetic throughput alone cannot reproduce every type of interference.
 
 `NCCL_TESTS_CONGESTION_WARMUP_MS` sets the common warm-up wait from 0 to 600000 ms (default 2000). Use a longer warm-up if clocks or temperatures are still changing. The usual `-w` independently sets NCCL warm-up iterations per case.
 
@@ -62,34 +83,32 @@ First check functionality across all 11 standard runners. The Python tool uses t
 python3 tools/check_congestion.py --gpus 4 --smoke --levels 0 25 50 75 100 cublas
 ```
 
-For a pilot on the four primary collectives, start with longer windows for small messages. Each command creates its own results directory. The split below is a starting point for four A100s. Increase `--iters` if coverage is insufficient. A 256-byte lower bound avoids zero-length transfers from alignment in some collectives. For AllReduce alone, use `--benchmarks all_reduce --min-bytes 8` to include the smallest cases.
+For a short pilot on the four primary collectives, run
 
 ```bash
-common=(--gpus 4 --benchmarks all_reduce all_gather reduce reduce_scatter
-        --levels 0 50 75 100 --runs 10 --warmup-ms 5000)
-python3 tools/check_congestion.py "${common[@]}" --min-bytes 256 --max-bytes 1M --iters 5000
-python3 tools/check_congestion.py "${common[@]}" --min-bytes 2M --max-bytes 1G --iters 500
+python3 tools/check_congestion.py --profile explore --mode contention --gpus 4 \
+  --benchmarks all_reduce all_gather reduce_scatter reduce \
+  --levels 0 50 75 100 --min-bytes 2K --max-bytes 1G --iters 50 --runs 5
 ```
 
-For small messages where CPU submission dominates, try a separate experiment using `--iters 100 --graphs 50` (NCCL graph capture and replay). Keep graph mode consistent within comparisons. The background workload always uses its own graph. The original GEMM needs much longer sampling windows, so compare it first with `--min-bytes 128M --max-bytes 1G --iters 200 --levels 75 90 100 cublas`.
+Start with `--benchmarks all_reduce` for a faster comparison. Omit `--benchmarks` to cover all 11 standard runners. The checker uses one host thread and a new process for each launch. Within a round it shuffles levels using the saved seed. The checker supports 5, 10, 20 or 30 independent launches per level.
 
-Each run is a new process. The checker shuffles the levels within each round using a recorded seed and preserves stdout, stderr, settings and individual measurements. It accepts 10, 20 or 30 launches per level. Internal iterations in one launch contribute one latency observation per case. Omit `--benchmarks` to check all 11 standard tests. The automated checker targets the single-process, single-host-thread harness with one or more GPUs.
+| Setting | Default `--profile explore` | `--profile strict` |
+|---|---|---|
+| Workload unless overridden | contention | spatial |
+| Default measured iterations per case | 50 | 50 |
+| Default NCCL warm-ups per case | 5 | 25 |
+| Default independent launches | 5 | 10 |
+| Compute throughput CV per GPU and latency CV | Both < 5% | ≤ 1% compute, ≤ 2% latency |
+| Relative 95% CI half-width | Reported | ≤ 5% |
 
-| Metric across independent launches | Target used by `summary.csv` |
-|---|---:|
-| Per-GPU compute TFLOP/s CV, each case and whole sweep | ≤ 1% |
-| NCCL latency CV, each size and buffer mode | ≤ 2% |
-| Relative half-width of a two-sided 95% confidence interval for the mean | ≤ 5% |
+Exploration caps measured iterations per size and buffer mode at 50 including NCCL graph replays. The separate `--warmup-iters` and correctness check are untimed. No graph replay is enabled by default. Use `--profile strict` for longer experiments. Both modes use sample standard deviation divided by the mean. The two-sided Student interval half-width in percent is `t(0.975, runs - 1) * CV_percent / sqrt(runs)`. Interpret it under independent, approximately normal launch means. A five-launch pilot is a screen. Recheck promising configurations with more independent launches. The checker never trims outliers or repeats runs until they pass.
 
-These are experimental targets. There is no hardware-independent guarantee. The checker uses sample standard deviation divided by the mean for CV. The Student interval half-width in percent is `t(0.975, runs - 1) * CV_percent / sqrt(runs)`. Interpret it under independent, approximately normal launch means. Inspect drifts, outliers or multiple modes before drawing conclusions. A CV above 5% warrants investigation. No outlier removal or automatic retries are performed.
+The results directory contains raw stdout, worker logs and settings. After every successful launch the checker appends values to `measurements.csv` and any warnings to `quality.csv`. After the full experiment, `summary.csv` contains per-series CVs and `scaling.csv` compares mean latency by size and buffer mode. A negative `change_pct` means the next numeric level ran faster. `ratio_to_idle` requires a level-0 control. Inspect the coverage and CV before interpreting differences. The checker does not require monotone means.
 
-The checker appends warnings and invalid observations to `quality.csv` after each launch. A sweep drain alone is a warning. A drain observed during timing (including the first boundary batch), or insufficient sampling, flags that size and buffer mode as `INVALID` for the affected benchmark and level. The checker continues the remaining launches. All GPUs participate in the same collective, so it retains the individual values for the whole case and leaves its aggregate statistics blank. A missing rate from zero complete batches is blank. The independent sweep statistics still include any gaps.
-
-For each loaded GPU the checker requires ten or more complete batch intervals covering 90–110% of the timed duration. Increase `--iters` or `--graphs` if coverage is too short. Smoke mode skips this coverage test and the cross-run statistics.
-
-* Exit 0 means every checked series passed or the smoke test completed. Sweep warnings alone allow exit 0.
-* Exit 1 means at least one series missed a target or had an invalid observation. Inspect `quality.csv`, `summary.csv` and the raw logs.
-* Exit 2 indicates a failed launch, invalid configuration, missing or inconsistent telemetry, a mapping change or stalled sweep. These failures stop the experiment.
+* A drain recorded only at sweep level produces a warning. A timed drain marks the case `INVALID` for all participating GPUs. Raw values are retained.
+* A compute window with fewer than ten whole batches or duration outside 90–110% of the timed interval is marked `SHORT`. The checker still reports the latency CV. Compute rates for the case remain unverified. In particular, short spatial or legacy GEMM cases may provide too few batches even when the worker is healthy. A missing rate is blank.
+* Exit 0 means the checked series passed or a smoke test completed. Smoke mode skips the coverage and CV checks. Exit 1 indicates an invalid, short or failed series. Exit 2 indicates a failed launch, invalid configuration, missing or inconsistent telemetry, a mapping change or stalled sweep.
 
 ## Diagnosing queue drains
 

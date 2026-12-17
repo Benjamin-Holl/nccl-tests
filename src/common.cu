@@ -1548,7 +1548,7 @@ int main(int argc, char* argv[], char **envp) {
             "[-h,--help]\n",
           programName);
 #ifdef NCCL_TESTS_CONGESTED
-        printf("In-process FP16 Tensor Core pressure per GPU. Levels scale the grid by SM count.\n"
+        printf("In-process FP16 Tensor Core pressure per GPU. Select the workload with NCCL_TESTS_CONGESTION_MODE=spatial|contention (default spatial).\n"
                "NCCL_TESTS_CONGESTION=0..100|none|cublas|high (default 100, high = legacy cuBLAS)\n"
                "NCCL_TESTS_CONGESTION_WARMUP_MS=2000\n");
 #endif

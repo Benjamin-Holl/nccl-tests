@@ -56,7 +56,7 @@ $ mpirun -np 64 -N 8 ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1
 
 See the [Performance](doc/PERFORMANCE.md) page for explanation about numbers, and in particular the "busbw" column.
 
-The [compute congestion benchmarks](doc/CONGESTION.md) run a separate Tensor Core workload on each benchmark GPU in the same process. For example, run `NCCL_TESTS_CONGESTION=75 ./build/all_reduce_congested_perf -g 4`. Replace `_perf` with `_congested_perf` for the other tests. Levels 1–100 scale the compute grid relative to the GPU's SM count. The new default is 100. Use 0 for an idle control or `cublas` for the original 8192 × 8192 GEMM. The guide includes a repeatability check across independent launches.
+The [compute congestion benchmarks](doc/CONGESTION.md) run a separate Tensor Core workload on each assigned GPU in the same process. Try `python3 tools/check_congestion.py --gpus 4 --benchmarks all_reduce --levels 0 50 75 100` for a 50-iteration contention pilot. Direct `*_congested_perf` launches retain the spatial grid control. Select `NCCL_TESTS_CONGESTION_MODE=contention` to vary work per launch instead. Set `NCCL_TESTS_CONGESTION=0` for an idle control or `cublas` for the original 8192 × 8192 GEMM.
 
 ### Arguments
 
