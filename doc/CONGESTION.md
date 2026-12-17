@@ -49,7 +49,7 @@ Start at 75 for substantial load with some scheduling headroom. Compare 90 and 1
 ## How the workload runs
 
 * The `tensor-v1` kernel uses 256 threads per block, eight warps and four independent FP32 accumulators per warp. Each warp performs 256 rounds of four FP16 16 × 16 × 16 matrix multiply-accumulates. Operands come from registers and a shared read-only 1 KiB set of tiles. The kernel writes a checksum per warp. It requires a device image built for SM 70 or newer.
-* The block performs 67,108,864 floating-point operations counting each multiply-add as two. Each graph replay runs eight consecutive bounded kernels. A worker keeps 16 graph replays queued on a nonblocking stream. It waits on the oldest completion while later replays execute. No host duty-cycle sleeps or per-collective launches set the pressure. Short finite kernels allow other work to make progress even when kernels cannot execute together.
+* The block performs 67,108,864 floating-point operations counting each multiply-add as two. Each graph replay runs eight consecutive bounded kernels. A worker keeps 32 graph replays queued on a nonblocking stream. It waits on the oldest completion while later replays execute and refills the slot before computing event timing. No host duty-cycle sleeps or per-collective launches set the pressure. Short finite kernels allow other work to make progress even when kernels cannot execute together.
 * At 108 blocks each kernel contains 7.25 GFLOP. At a hypothetical 270 TFLOP/s this takes about 27 microseconds, compared with about 4.1 milliseconds for an 8192-cubed GEMM at that same rate. These are arithmetic estimates. They exclude dispatch, contention and clock changes.
 * The legacy `cublas-v1` mode queues four one-GEMM graphs. It uses two untransposed FP16 matrices filled with 0.125, FP32 accumulation and FP16 output. Allow 384 MiB for matrices and 32 MiB for workspace per GPU, plus library overhead.
 * Every worker must finish a replay before the coordinated warm-up. Workers run through NCCL warm-ups, timed cases, validation and rank synchronization. Worker errors propagate to the benchmark. The common harness reuses its pinned validation buffer and waits only on the data initialization stream during setup and verification.
@@ -83,9 +83,19 @@ Each run is a new process. The checker shuffles the levels within each round usi
 
 These are experimental targets. There is no hardware-independent guarantee. The checker uses sample standard deviation divided by the mean for CV. The Student interval half-width in percent is `t(0.975, runs - 1) * CV_percent / sqrt(runs)`. Interpret it under independent, approximately normal launch means. Inspect drifts, outliers or multiple modes before drawing conclusions. A CV above 5% warrants investigation. No outlier removal or automatic retries are performed.
 
-* Exit 0 means every checked series passed, or the requested smoke test completed. Smoke mode checks launch, validation and sweep progress only.
-* Exit 1 means at least one series missed a target. Inspect `summary.csv` and the raw logs.
-* Exit 2 indicates a failed launch, invalid configuration or inadequate measurement. A queue drain, a changed mapping, a missing case or insufficient sampling invalidates the run. The checker requires at least ten completed batch intervals and their total duration to be within 10% of the timed window for each loaded GPU. These are measurement quality checks.
+The checker appends warnings and invalid observations to `quality.csv` after each launch. A sweep drain alone is a warning. A drain observed during timing (including the first boundary batch), or insufficient sampling, flags that size and buffer mode as `INVALID` for the affected benchmark and level. The checker continues the remaining launches. All GPUs participate in the same collective, so it retains the individual values for the whole case and leaves its aggregate statistics blank. A missing rate from zero complete batches is blank. The independent sweep statistics still include any gaps.
+
+For each loaded GPU the checker requires ten or more complete batch intervals covering 90–110% of the timed duration. Increase `--iters` or `--graphs` if coverage is too short. Smoke mode skips this coverage test and the cross-run statistics.
+
+* Exit 0 means every checked series passed or the smoke test completed. Sweep warnings alone allow exit 0.
+* Exit 1 means at least one series missed a target or had an invalid observation. Inspect `quality.csv`, `summary.csv` and the raw logs.
+* Exit 2 indicates a failed launch, invalid configuration, missing or inconsistent telemetry, a mapping change or stalled sweep. These failures stop the experiment.
+
+## Diagnosing queue drains
+
+Inspect `grep 'observed_drains=' build/congestion-check-*/*.log` for the phase, window number and longest host interval between refills associated with a detected drain. The window number matches the case number in the common harness. Phase boundaries are host observations. A GPU may have finished earlier. The reported gap includes time spent waiting for a GPU event and submitting work, so it cannot establish GPU idle time.
+
+If drains cluster in the first NCCL warm-up, compare a separate pilot with `NCCL_RUNTIME_CONNECT=0` on NCCL builds that support it. This moves some connection setup to communicator initialization before the common harness starts the workers. Keep the setting consistent across compared trials. For scattered long gaps, check CPU oversubscription and the job's CPU binding. Allow CPU time for one feeder per GPU in addition to the test and NCCL progress threads.
 
 ## Reading the logs
 

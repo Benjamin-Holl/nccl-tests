@@ -30,12 +30,12 @@ def log(level="50", gpus=2):
 
 class CongestionTests(unittest.TestCase):
     def test_idle_control(self):
-        _, metrics = check.parse_log(log("0"), "0", 2, [8192], 100)
+        _, metrics, issues = check.parse_log(log("0"), "0", 2, [8192], 100)
         self.assertEqual(len(metrics), 2)
         self.assertEqual(metrics[("latency_us", 8192, "in", "-")], 100)
 
     def test_gpu_and_mode_are_separate(self):
-        _, metrics = check.parse_log(log(), "50", 2, [8192], 100)
+        _, metrics, issues = check.parse_log(log(), "50", 2, [8192], 100)
         self.assertEqual(len(metrics), 8)
         self.assertEqual(metrics[("case_tflops", 8192, "out", 1)], 144.95514624)
         self.assertEqual(metrics[("case_tflops", 8192, "in", 0)], 144.95514624)
@@ -43,13 +43,25 @@ class CongestionTests(unittest.TestCase):
     def test_reject_invalid_telemetry(self):
         for old, new in (("slot1", "slot0"), ("level=50", "level=40"), ("blocks=54", "blocks=53"),
                          ("warmup_batches=10000", "warmup_batches=0"), ("sweep_batches=200", "sweep_batches=0"),
-                         ("queue_drains=0", "queue_drains=1"), ("sweep_queue_drains=0", "sweep_queue_drains=1"),
+                         ("queue_drains=0", "queue_drains=-1"), ("sweep_queue_drains=0", "sweep_queue_drains=-1"),
                          ("case=2 device=0", "case=2 device=1"), ("case=1 device=0", "device=0"),
                          ("actual_bytes=8192", "actual_bytes=0"), ("in_place=1", "in_place=0"),
                          ("gpu_ms=10", "gpu_ms=8"), ("batches=50", "batches=9"),
                          ("tflops=144.95514624", "tflops=130"), ("latency_us=100", "latency_us=nan")):
             with self.subTest(field=old), self.assertRaises(ValueError):
                 check.parse_log(log().replace(old, new, 1), "50", 2, [8192], 100)
+
+    def test_sweep_drains_are_warnings(self):
+        text = log().replace("sweep_queue_drains=0", "sweep_queue_drains=1")
+        _, metrics, issues = check.parse_log(text, "50", 2, [8192], 100)
+        self.assertEqual(len(metrics), 8)
+        self.assertEqual([(issue[0], issue[3]) for issue in issues], [("WARN", 0), ("WARN", 1)])
+
+    def test_short_window_is_flagged(self):
+        text = log().replace("batches=50 gpu_ms=10 tflops=144.95514624", "batches=0 gpu_ms=0 tflops=0", 1)
+        _, metrics, issues = check.parse_log(text, "50", 2, [8192], 100)
+        self.assertEqual(issues[0][:4], ("INVALID", 8192, "out", 0))
+        self.assertIsNone(metrics[("case_tflops", 8192, "out", 0)])
 
     def test_sample_sd_and_ci(self):
         values = [99] * 5 + [101] * 5
@@ -65,6 +77,10 @@ class CongestionTests(unittest.TestCase):
         def simulate(cmd, *, env, stderr, **kwargs):
             self.assertEqual(cmd[-2:], ["-c", "1"])
             output = log(env["NCCL_TESTS_CONGESTION"])
+            if "50-01.log" in stderr.name:
+                output = output.replace("sweep_queue_drains=0", "sweep_queue_drains=1")
+            if "50-02.log" in stderr.name:
+                output = output.replace("queue_drains=0", "queue_drains=1", 1)
             if "50-10.log" in stderr.name:
                 output = output.replace("sweep_tflops=144.95514624", "sweep_tflops=120", 1)
             stderr.write(output)
@@ -80,6 +96,9 @@ class CongestionTests(unittest.TestCase):
             with next(Path(directory).glob("*/summary.csv")).open() as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual(len(rows), 10)
+            invalid = [r for r in rows if r["status"] == "INVALID"]
+            self.assertEqual(len(invalid), 3)
+            self.assertTrue(all(r["buffer_mode"] == "out" and r["run_10"] for r in invalid))
             failures = [r for r in rows if r["status"] == "FAIL"]
             self.assertEqual(len(failures), 1)
             self.assertEqual(failures[0]["gpu"], "0")

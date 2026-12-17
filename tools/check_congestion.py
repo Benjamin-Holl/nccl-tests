@@ -62,11 +62,17 @@ def parse_log(text, level, gpus, sizes, iterations, smoke=False):
     identity = {i: (r["actual_bytes"], r["type"], r["op"], r["root"]) for i, r in cases.items()}
     metadata = (recipe, info, identity)
     metrics = {}
+    issues = []
     for gpu, record in summaries.items():
         if int(recipe["warmup_ms"]) >= 1000 and int(record["warmup_batches"]) <= 0:
             raise ValueError(f"GPU {gpu} made no progress during warmup")
-        if int(record["sweep_batches"]) <= 0 or int(record["sweep_queue_drains"]) != 0:
-            raise ValueError(f"GPU {gpu} made no progress or its queue drained")
+        if int(record["sweep_batches"]) <= 0:
+            raise ValueError(f"GPU {gpu} made no progress during the sweep")
+        drains = int(record["sweep_queue_drains"])
+        if drains < 0:
+            raise ValueError("negative sweep drain count")
+        if drains:
+            issues.append(("WARN", 0, "-", gpu, f"{drains} sweep queue drain(s)"))
         if level != "cublas":
             blocks = max(1, (int(info[gpu]["sms"]) * int(level) + 50) // 100)
             if int(info[gpu]["blocks"]) != blocks:
@@ -89,24 +95,27 @@ def parse_log(text, level, gpus, sizes, iterations, smoke=False):
             raise ValueError(f"missing pressure sample in case {i}")
         for gpu, r in by_gpu.items():
             batches = int(r["batches"])
-            if int(r["queue_drains"]) != 0:
-                raise ValueError(f"queue drained in case {i}, GPU {gpu}")
+            drains = int(r["queue_drains"])
+            ms = float(r["gpu_ms"])
+            rate = float(r["tflops"])
+            if drains < 0 or batches < 0 or not math.isfinite(ms) or ms < 0:
+                raise ValueError(f"invalid counters at case {i}, GPU {gpu}")
+            if drains:
+                issues.append(("INVALID", requested, mode, gpu, f"{drains} timed queue drain(s)"))
             if smoke:
                 continue
-            # The worker reports whole intervals between adjacent CUDA events.
-            # Reject short windows or excessive lag instead of accepting a noisy rate.
-            ms = float(r["gpu_ms"])
-            if batches < 10 or ms <= 0 or not 0.9 * latency * iterations <= ms * 1000 <= 1.1 * latency * iterations:
-                raise ValueError(f"insufficient coverage at {requested} bytes ({mode}), GPU {gpu}, "
-                                 f"{batches} batches in {ms:g} ms. Increase --iters or --graphs")
-            rate = float(r["tflops"])
-            if not math.isclose(rate, batches * float(info[gpu]["batch_flops"]) / (ms * 1e9),
-                                rel_tol=1e-6):
+            if (batches == 0) != (ms == 0):
+                raise ValueError(f"inconsistent sample duration at case {i}, GPU {gpu}")
+            expected_rate = batches * float(info[gpu]["batch_flops"]) / (ms * 1e9) if ms else 0
+            if not math.isclose(rate, expected_rate, rel_tol=1e-6):
                 raise ValueError(f"inconsistent compute counters at case {i}, GPU {gpu}")
-            metrics[("case_tflops", requested, mode, gpu)] = rate
-    if not all(math.isfinite(x) and x > 0 for x in metrics.values()):
+            if batches < 10 or not 0.9 * latency * iterations <= ms * 1000 <= 1.1 * latency * iterations:
+                issues.append(("INVALID", requested, mode, gpu,
+                               f"insufficient coverage ({batches} batches in {ms:g} ms). Increase --iters or --graphs"))
+            metrics[("case_tflops", requested, mode, gpu)] = rate if batches else None
+    if not all(math.isfinite(x) and x > 0 for x in metrics.values() if x is not None):
         raise ValueError("non-positive or non-finite measurement")
-    return metadata, metrics
+    return metadata, metrics, issues
 
 
 def summarize(metric, values):
@@ -122,6 +131,11 @@ def summarize(metric, values):
 def execute(args, results, sizes):
     series = defaultdict(list)
     setups = {}
+    invalid = set()
+    quality = results / "quality.csv"
+    with quality.open("w", newline="") as stream:
+        csv.writer(stream).writerow(["benchmark", "level", "run", "status", "requested_bytes",
+                                     "buffer_mode", "gpu", "reason"])
     rng = random.Random(args.seed)
     runs = 1 if args.smoke else args.runs
     for bench in args.benchmarks:
@@ -140,13 +154,24 @@ def execute(args, results, sizes):
                 with prefix.with_suffix(".out").open("w") as stdout, log.open("w") as stderr:
                     subprocess.run(cmd, env=env, stdout=stdout, stderr=stderr,
                                    check=True, timeout=args.timeout)
-                setup, measurements = parse_log(log.read_text(), level, args.gpus, sizes,
-                                                args.iters * max(1, args.graphs), args.smoke)
+                setup, measurements, issues = parse_log(
+                    log.read_text(), level, args.gpus, sizes, args.iters * max(1, args.graphs), args.smoke)
+                if issues:
+                    with quality.open("a", newline="") as stream:
+                        writer = csv.writer(stream)
+                        for status, size_bytes, mode, gpu, reason in issues:
+                            writer.writerow([bench, level, run, status, size_bytes, mode, gpu, reason])
+                            print(f"{status} {prefix.name} {size_bytes} B {mode} GPU {gpu} — {reason}", file=sys.stderr)
+                            if status == "INVALID":
+                                invalid.add((bench, level, size_bytes, mode))
                 if setups.setdefault((bench, level), setup) != setup:
                     raise ValueError(f"configuration or GPU mapping changed in {log}")
                 for key, value in measurements.items():
                     series[(bench, level, *key)].append(value)
     if args.smoke:
+        if invalid:
+            print(f"Smoke test had invalid measurements. See {quality}")
+            return 1
         print("Smoke test passed. Repeatability was not assessed.")
         return 0
     failed = 0
@@ -158,12 +183,18 @@ def execute(args, results, sizes):
         for key, values in sorted(series.items()):
             if len(values) != runs:
                 raise ValueError(f"incomplete series for {key}")
-            stats = summarize(key[2], values)
+            bench, level, metric, size_bytes, mode, gpu = key
+            if (bench, level, size_bytes, mode) in invalid:
+                # A pressure glitch on one rank affects the collective on all ranks.
+                writer.writerow([*key, "", "", "", "", "INVALID", *values])
+                failed += 1
+                continue
+            stats = summarize(metric, values)
             writer.writerow([*key, *stats, *values])
             if stats[-1] != "PASS":
                 failed += 1
                 print(f"FAIL {key} CV {stats[1]:.3f}% (limit {stats[3]}%), 95% CI ±{stats[2]:.3f}%")
-    print(f"{failed} of {len(series)} series exceeded the targets. See {results / 'summary.csv'}")
+    print(f"{failed} of {len(series)} series failed or were invalid. See {results / 'summary.csv'}")
     return int(bool(failed))
 
 

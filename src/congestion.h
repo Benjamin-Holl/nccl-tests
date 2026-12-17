@@ -11,6 +11,7 @@
 using CongestionMax = std::function<long long(long long)>;
 int startCongestion(int proc, int thread, int nGpus, const int* gpus, bool leader, CongestionMax maximum);
 int stopCongestion(int result);
+void congestionPhase(const char* phase, bool previousCase = false);
 void beginCongestionSample();
 void endCongestionSample();
 void reportCongestionSample(size_t bytes, size_t actual, int inPlace, double latencyUs, int type, int op, int root);

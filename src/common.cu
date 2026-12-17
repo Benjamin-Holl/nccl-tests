@@ -748,17 +748,26 @@ testResult_t destroyEvents(struct threadArgs* args, int eventIters) {
 }
 
 testResult_t BenchTime(struct threadArgs* args, size_t requestedBytes, ncclDataType_t type, ncclRedOp_t op, int root, int in_place) {
+#ifdef NCCL_TESTS_CONGESTED
+  congestionPhase("between_cases");
+#endif
   size_t count = args->nbytes / wordSize(type);
   if (datacheck) {
     // Initialize sendbuffs, recvbuffs and expected
     TESTCHECK(args->collTest->initData(args, type, op, root, 99, in_place));
   }
 
+#ifdef NCCL_TESTS_CONGESTED
+  congestionPhase("init_data");
+#endif
   // Warm-up immediately after data initialization
   for (int iter = 0; iter < warmup_iters; iter++) {
     TESTCHECK(startColl(args, type, op, root, in_place, iter));
   }
   TESTCHECK(completeColl(args));
+#ifdef NCCL_TESTS_CONGESTED
+  congestionPhase("nccl_warmup");
+#endif
 
   Barrier(args);
 
@@ -926,6 +935,9 @@ testResult_t BenchTime(struct threadArgs* args, size_t requestedBytes, ncclDataT
       if (wrongElts) break;
   }
 
+#ifdef NCCL_TESTS_CONGESTED
+  congestionPhase("validation", true);
+#endif
   double timeUsec = (report_cputime ? cputimeSec : deltaSec)*1.0E6;
   writeBenchmarkLineBody(timeUsec, algBw, busBw, args->reportErrors, wrongElts, report_cputime, report_timestamps, in_place==0);
 

@@ -24,7 +24,7 @@ constexpr size_t workspaceBytes = 32u << 20;
 constexpr int threads = 256;
 constexpr int steps = 256;       // Four independent 16x16x16 MMAs per warp per step.
 constexpr int kernels = 8;       // Serial kernels per tensor graph.
-constexpr int queueDepth = 16;   // Host wakeups are off the critical path.
+constexpr int queueDepth = 32;   // Host wakeups are off the critical path.
 constexpr double flopsPerBlock = double(threads / 32) * steps * 4 * 2 * 16 * 16 * 16;
 constexpr double gemmFlops = 2.0 * matrixSize * matrixSize * matrixSize;
 
@@ -101,7 +101,7 @@ struct Workload {
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t executable = nullptr;
   cudaEvent_t done[queueDepth] = {};
-  cudaEvent_t previous = nullptr;
+  cudaEvent_t previous = nullptr, spare = nullptr;
   int depth = queueDepth;
 
   cublasStatus_t gemm() {
@@ -182,10 +182,11 @@ struct Workload {
       flops = blocks * flopsPerBlock * kernels;
     }
     CUDACHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
-    // Keep an extra event so we never overwrite a timestamp before using it.
+    // A spare lets us refill before processing the two completed timestamps.
     for (int i = 0; i < depth; ++i)
       CUDACHECK(cudaEventCreateWithFlags(&done[i], cudaEventBlockingSync));
     CUDACHECK(cudaEventCreateWithFlags(&previous, cudaEventBlockingSync));
+    CUDACHECK(cudaEventCreateWithFlags(&spare, cudaEventBlockingSync));
 
     char host[256], pci[32];
     int driver, runtime;
@@ -210,6 +211,7 @@ struct Workload {
     if (stream) cudaStreamSynchronize(stream);
     for (auto event : done) if (event) cudaEventDestroy(event);
     if (previous) cudaEventDestroy(previous);
+    if (spare) cudaEventDestroy(spare);
     if (executable) cudaGraphExecDestroy(executable);
     if (graph) cudaGraphDestroy(graph);
     if (handle) cublasDestroy(handle);
@@ -242,6 +244,8 @@ struct Worker {
   std::mutex lock;
   Progress total, warmupStart, sweepStart, sampleStart, sample;
   bool skipBoundary = false;
+  unsigned long long reportedDrains = 0;
+  double maxDrainGapMs = 0;
 
   Progress snapshot() {
     std::lock_guard<std::mutex> guard(lock);
@@ -249,22 +253,32 @@ struct Worker {
   }
 
   testResult_t feed(Workload& work) {
+    auto lastRefill = Clock::now();
     for (int slot = 1; !stop.load(); slot = (slot + 1) % work.depth) {
       CUDACHECK(cudaEventSynchronize(work.done[slot]));
       if (stop.load()) break;
-      float ms;
-      CUDACHECK(cudaEventElapsedTime(&ms, work.previous, work.done[slot]));
-      std::swap(work.previous, work.done[slot]);
+      std::swap(work.spare, work.done[slot]);
       cudaError_t tail = cudaEventQuery(work.done[(slot + work.depth - 1) % work.depth]);
       if (tail != cudaSuccess && tail != cudaErrorNotReady) CUDACHECK(tail);
       TESTCHECK(work.enqueue(slot));
+      auto now = Clock::now();
+      double gap = std::chrono::duration<double, std::milli>(now - lastRefill).count();
+      lastRefill = now;
+      float ms;
+      CUDACHECK(cudaEventElapsedTime(&ms, work.previous, work.spare));
+      std::swap(work.previous, work.spare);
       // No CUDA calls, sleeps or I/O while holding the snapshot lock.
       std::lock_guard<std::mutex> guard(lock);
       total.batches++;
       total.ms += ms;
-      if (tail == cudaSuccess) total.drains++;
+      if (tail == cudaSuccess) {
+        total.drains++;
+        maxDrainGapMs = std::max(maxDrainGapMs, gap);
+      }
       if (skipBoundary) {
-        sampleStart = total; // Discard the batch straddling this case's start.
+        // Omit the straddling batch from the rate, but retain boundary drains.
+        sampleStart.batches = total.batches;
+        sampleStart.ms = total.ms;
         skipBoundary = false;
       }
     }
@@ -353,12 +367,38 @@ int startCongestion(int proc, int thread, int nGpus, const int* gpus, bool leade
   for (auto& w : workers) result = std::max(result, int(w.status.load()));
   result = int(maximum(result));
   if (result) return group.shutdown(result);
-  for (auto& w : workers) w.sweepStart = w.snapshot();
+  for (auto& w : workers) {
+    std::lock_guard<std::mutex> guard(w.lock);
+    w.sweepStart = w.total;
+    w.reportedDrains = w.total.drains;
+    w.maxDrainGapMs = 0;
+  }
   group.start = Clock::now();
   return testSuccess;
 }
 
+// Attribute refill delays to the phase where the host observed them.
+// Flush only outside the timer. A host refill gap is not a GPU idle duration.
+void congestionPhase(const char* phase, bool previousCase) {
+  for (auto& w : group.workers) {
+    unsigned long long drains;
+    double gap;
+    {
+      std::lock_guard<std::mutex> guard(w.lock);
+      drains = w.total.drains - w.reportedDrains;
+      gap = w.maxDrainGapMs;
+      w.reportedDrains = w.total.drains;
+      w.maxDrainGapMs = 0;
+    }
+    if (drains)
+      fprintf(stderr, "# congestion phase=%s proc=%d thread=%d device=%d window=%llu "
+              "observed_drains=%llu max_refill_gap_ms=%.6f\n",
+              phase, group.proc, group.thread, w.device, group.sequence + !previousCase, drains, gap);
+  }
+}
+
 void beginCongestionSample() {
+  congestionPhase("before_timing");
   for (auto& w : group.workers) {
     std::lock_guard<std::mutex> guard(w.lock);
     w.skipBoundary = true;
@@ -371,6 +411,7 @@ void endCongestionSample() {
     std::lock_guard<std::mutex> guard(w.lock);
     w.sample = w.total.since(w.sampleStart);
   }
+  congestionPhase("timing_boundary");
 }
 
 void reportCongestionSample(size_t bytes, size_t actual, int inPlace, double latencyUs, int type, int op, int root) {
